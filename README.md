@@ -95,6 +95,10 @@ Web apps can't reach `localhost`. For those, follow the [self-hosting guide](doc
 
 See [CONTRIBUTING.md](CONTRIBUTING.md). Report vulnerabilities privately, as described in [SECURITY.md](SECURITY.md).
 
+## Credits
+
+Rally is built by [Chris Sharkey](https://github.com/chrissharkey) and [Sara](https://github.com/saratonin-git).
+
 ## License
 
 [MIT](LICENSE)
