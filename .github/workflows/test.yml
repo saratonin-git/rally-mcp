@@ -38,5 +38,5 @@ jobs:
 
       - name: Run pytest
         env:
-          RALLY_DATABASE_URL: postgresql+asyncpg://rally:rally_dev@127.0.0.1:5432/rally
+          DATABASE_URL: postgresql+asyncpg://rally:rally_dev@127.0.0.1:5432/rally
         run: pytest -v

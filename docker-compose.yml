@@ -1,20 +1,37 @@
+# Local setup: Rally and PostgreSQL, reachable only from this machine.
+# For a public server use deploy/docker-compose.production.yml.
 services:
+  rally:
+    build: .
+    environment:
+      DATABASE_URL: postgresql+asyncpg://rally:rally_dev@postgres:5432/rally
+      RALLY_BASE_URL: http://localhost:8799
+      # Set to true to try browser sign-in. Codes appear in `docker compose logs rally`.
+      RALLY_OAUTH_ENABLED: ${RALLY_OAUTH_ENABLED:-false}
+      RALLY_MAILER_BACKEND: console
+    ports:
+      - "127.0.0.1:8799:8799"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: unless-stopped
+
   postgres:
     image: postgres:16-alpine
-    container_name: rally-postgres
     environment:
       POSTGRES_USER: rally
       POSTGRES_PASSWORD: rally_dev
       POSTGRES_DB: rally
     ports:
-      - "5432:5432"
+      - "127.0.0.1:5432:5432"
     volumes:
       - rally_pgdata:/var/lib/postgresql/data
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U rally -d rally"]
       interval: 5s
       timeout: 5s
-      retries: 5
+      retries: 10
+    restart: unless-stopped
 
 volumes:
   rally_pgdata:

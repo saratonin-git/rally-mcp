@@ -1,0 +1,36 @@
+# Production example. Put a TLS reverse proxy in front of 127.0.0.1:8799.
+#   cp .env.example .env    # then set RALLY_BASE_URL, POSTGRES_PASSWORD and mail settings
+#   docker compose --env-file .env -f deploy/docker-compose.production.yml up -d --build
+name: rally-production
+services:
+  rally:
+    build: ..
+    env_file: ../.env
+    environment:
+      # Use a URL-safe password, for example from: openssl rand -hex 32
+      DATABASE_URL: postgresql+asyncpg://rally:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}@postgres:5432/rally
+      RALLY_BASE_URL: ${RALLY_BASE_URL:?Set RALLY_BASE_URL in .env}
+    ports:
+      - "127.0.0.1:8799:8799"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: unless-stopped
+
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: rally
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+      POSTGRES_DB: rally
+    volumes:
+      - rally_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U rally -d rally"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    restart: unless-stopped
+
+volumes:
+  rally_pgdata:
