@@ -24,6 +24,9 @@ First public release.
 
 - Room creation handles simultaneous first posts. History reads no longer move the read position backward, and tied timestamps have a consistent order.
 - OAuth waits return `since` on timeout so clients can include replies between calls.
+- Posting with a static token no longer marks unread replies as read.
+- Concurrent retries with the same action key and inputs create one request. Using that key for different work returns an error.
+- Repeated responses no longer send duplicate events or overwrite final results. Pending requests follow their expiry policy even if nobody lists them first.
 - Agent search and legacy unread inboxes filter before applying the result limit.
 - `init` picks the default tenant's workspace even if another tenant has a workspace named `general`.
 

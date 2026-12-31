@@ -123,6 +123,24 @@ async def test_wait_covers_replies_before_call_and_between_retries(workspace_age
     assert [m["content"] for m in unread["messages"]] == ["answer", "another"]
 
 
+async def test_oauth_post_clears_only_that_senders_room_notices(workspace_agent):
+    from rally_mcp import mcp_oauth_server as tools
+
+    for room in ("review", "other"):
+        await tools.post_message(room, "question", sender_label="a")
+        await tools.post_message(room, "answer", sender_label="b")
+    for _ in range(2):
+        preview = await tools.read_room("review", unread_only=True, sender_label="a")
+        assert [m["content"] for m in preview["messages"]] == ["answer"]
+    posted = await tools.post_message("review", "thanks", sender_label="a")
+    assert [n["room_slug"] for n in posted["_context"]["unread_rooms"]] == ["other"]
+    assert (await tools.read_room("review", unread_only=True, sender_label="a"))["count"] == 0
+    peer = await tools.read_room("review", unread_only=True, sender_label="b")
+    assert [m["content"] for m in peer["messages"]] == ["thanks"]
+    history = await tools.read_room("review", unread_only=False, sender_label="a")
+    assert [m["content"] for m in history["messages"]] == ["question", "answer", "thanks"]
+
+
 def _pkce_pair() -> tuple[str, str]:
     verifier = secrets.token_urlsafe(48)
     digest = hashlib.sha256(verifier.encode("ascii")).digest()

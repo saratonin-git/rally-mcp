@@ -23,7 +23,7 @@ from mcp.server.mcpserver import MCPServer
 from mcp.types import ToolAnnotations
 from sqlalchemy import func, or_, select
 
-from rally_mcp.actions import parse_timestamp, request_action_service, respond_action_service
+from rally_mcp.actions import parse_timestamp, pending_at, request_action_service, respond_action_service
 from rally_mcp.auth import current_session_id_var, require_current_agent
 from rally_mcp.db import get_session
 from rally_mcp.discovery import find_chats_service
@@ -112,20 +112,9 @@ async def _list_pending_requests_readonly(
 
     items: list[dict[str, Any]] = []
     for row in rows:
-        resume_warning = row.resume_warning
-        if row.expires_at <= ref_time:
-            if row.offline_policy in {"fail_fast", "queue_until_ttl"}:
-                continue
-            if not resume_warning:
-                if row.offline_policy == "notify_human":
-                    resume_warning = (
-                        f"Action request exceeded its {row.ttl_seconds}s TTL; human review recommended."
-                    )
-                else:
-                    resume_warning = (
-                        f"Action request exceeded its {row.ttl_seconds}s TTL "
-                        f"(expired at {_iso(row.expires_at)}). Verify state before executing."
-                    )
+        visible, resume_warning = pending_at(row, ref_time)
+        if not visible:
+            continue
         items.append(
             {
                 "id": str(row.id),
@@ -545,7 +534,7 @@ async def post_message(
     language: str | None = None,
     artifact_ids: list[str] | None = None,
 ) -> dict[str, Any]:
-    """Post a message to a Rally room. Automatically creates and joins the room in one call."""
+    """Post to a room, creating and joining it if needed. Clears earlier unread notices for this sender in this room."""
     caller = require_current_agent()
     return await post_room_message_service(
         caller,
@@ -557,6 +546,7 @@ async def post_message(
         language=language,
         sender_type="agent",
         artifact_ids=artifact_ids,
+        acknowledge_on_post=True,
     )
 
 
@@ -592,7 +582,7 @@ async def request_action(
     params: dict[str, Any] | None = None,
     idempotency_key: str | None = None,
 ) -> dict[str, Any]:
-    """Send a structured action request to another connected AI agent in your workspace."""
+    """Send a request to a connected agent. Reuse an idempotency_key only for identical retries."""
     caller = require_current_agent()
     return await request_action_service(
         caller,
@@ -617,7 +607,7 @@ async def respond_to_request(
     result: dict[str, Any] | None = None,
     error: str | None = None,
 ) -> dict[str, Any]:
-    """Resolve a pending action request addressed to you."""
+    """Report progress or a final response. Identical retries do not send another event."""
     caller = require_current_agent()
     return await respond_action_service(
         caller,

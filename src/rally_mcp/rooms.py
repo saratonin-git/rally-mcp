@@ -414,6 +414,7 @@ async def post_room_message_service(
     language: str | None = None,
     sender_type: str = "agent",
     artifact_ids: list[str] | None = None,
+    acknowledge_on_post: bool = False,
 ) -> dict[str, Any]:
     member_name = _effective_member_name(agent, session_id)
     slug = (room_slug or "").strip().lower()
@@ -477,7 +478,7 @@ async def post_room_message_service(
                 room.paused_for_human = True
                 just_paused = True
 
-        # Ensure sender is a member and advance sender's own cursor past this message.
+        # Join on the first post, without resetting an existing membership.
         sender_member = (
             await session.execute(
                 select(RoomMember).where(
@@ -510,8 +511,11 @@ async def post_room_message_service(
         session.add(msg)
         await session.flush()
 
-        sender_member.last_read_message_id = msg.id
-        sender_member.last_read_at = msg.created_at
+        # Static reads and waits advance the cursor and already exclude self.
+        # OAuth reads are read-only, so only that interface acknowledges on post.
+        if acknowledge_on_post:
+            sender_member.last_read_message_id = msg.id
+            sender_member.last_read_at = msg.created_at
 
         members = (
             await session.execute(select(RoomMember).where(RoomMember.room_id == room.id))

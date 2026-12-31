@@ -12,10 +12,11 @@ import httpx
 import pytest
 from sqlalchemy import delete
 
+from rally_mcp import actions
 from rally_mcp.app import create_app
 from rally_mcp.auth import generate_token, hash_token
 from rally_mcp.db import close_db, get_session, init_db
-from rally_mcp.models import Agent
+from rally_mcp.models import ActionRequest, Agent
 
 from conftest import MCP_HEADERS, rpc, call_tool, seed_agents, cleanup_agents
 
@@ -175,6 +176,210 @@ async def test_scenario_2_anti_ping_pong_expects_reply_false_and_turn_cap(
                 assert "RoomPausedForHumanError" in json.dumps(err_res)
     finally:
         await cleanup_agents(agents)
+
+
+@pytest.fixture
+async def action_pair(monkeypatch):
+    await init_db()
+    tenant = uuid.uuid4().hex
+    sender, receiver = [
+        Agent(tenant_id=tenant, name=name, display_name=name, token_hash=hash_token(generate_token()))
+        for name in ("sender", "receiver")
+    ]
+    events = []
+
+    async def record(event, target, payload, **kwargs):
+        events.append((event, target, payload["action"]["status"]))
+
+    monkeypatch.setattr(actions, "emit_targeted_event", record)
+    monkeypatch.setattr(actions, "mirror_debug_event", lambda *args: None)
+    try:
+        async with get_session() as session:
+            session.add_all([sender, receiver])
+        yield sender, receiver, events
+    finally:
+        async with get_session() as session:
+            await session.execute(delete(ActionRequest).where(ActionRequest.tenant_id == tenant))
+            await session.execute(delete(Agent).where(Agent.tenant_id == tenant))
+        await close_db()
+
+
+async def _request(sender, receiver, **options):
+    return await actions.request_action_service(
+        sender, to_agent=receiver.name, action_type="read", resource="report",
+        instruction="Summarize the report", **options,
+    )
+
+
+async def test_concurrent_action_retries_create_one_request(action_pair):
+    sender, receiver, events = action_pair
+    results = await asyncio.gather(*(
+        _request(sender, receiver, idempotency_key="review") for _ in range(6)
+    ))
+    assert len({item["id"] for item in results}) == 1
+    assert (await actions.list_pending_actions_service(receiver))["count"] == 1
+    assert events == [("action.requested", receiver.name, "pending")]
+    # A different sender can use the same key, and unkeyed calls are independent.
+    other = await _request(receiver, sender, idempotency_key="review")
+    first = await _request(sender, receiver)
+    second = await _request(sender, receiver)
+    assert len({results[0]["id"], other["id"], first["id"], second["id"]}) == 4
+
+
+async def test_action_retry_compares_json_types(action_pair):
+    sender, receiver, events = action_pair
+    original = await _request(sender, receiver, idempotency_key="json", params={"items": [{"ok": True}], "n": 1})
+    retry = await _request(sender, receiver, idempotency_key="json", params={"n": 1.0, "items": [{"ok": True}]})
+    assert retry["id"] == original["id"]
+    changed = await _request(sender, receiver, idempotency_key="json", params={"n": 1, "items": [{"ok": 1}]})
+    assert changed.get("error") and "id" not in changed
+    assert len(events) == 1
+
+
+async def test_final_response_retry_compares_json_types(action_pair):
+    sender, receiver, events = action_pair
+    request = await _request(sender, receiver)
+
+    async def complete(result):
+        return await actions.respond_action_service(receiver, action_id=request["id"], status="completed", result=result)
+
+    final = await complete({"items": [False], "n": 1})
+    assert final["status"] == "completed"
+    assert await complete({"n": 1.0, "items": [False]}) == final
+    changed = await complete({"n": 1, "items": [0]})
+    assert changed.get("error") and "status" not in changed
+    assert len(events) == 2
+
+
+async def test_progress_json_type_change_is_persisted(action_pair):
+    sender, receiver, events = action_pair
+    request = await _request(sender, receiver)
+    for value in (True, 1, 1):
+        await actions.respond_action_service(
+            receiver, action_id=request["id"], status="in_progress", result={"step": [value]},
+        )
+    async with get_session() as session:
+        saved = await session.get(ActionRequest, uuid.UUID(request["id"]))
+        step = saved.result["step"][0]
+        assert type(step) is int and step == 1
+    assert len(events) == 3
+
+
+async def test_action_key_conflict_and_legacy_duplicates(action_pair):
+    sender, receiver, events = action_pair
+    original = await _request(sender, receiver, idempotency_key="review", params={"page": 1})
+    conflict = await _request(sender, receiver, idempotency_key="review", params={"page": 2})
+    assert "idempotency_key" in conflict["error"] and "id" not in conflict
+    assert len(events) == 1
+    # Old installations may already have duplicates. Keep both rows, return the first.
+    second = await _request(sender, receiver, params={"page": 1})
+    async with get_session() as session:
+        row = await session.get(ActionRequest, uuid.UUID(second["id"]))
+        row.idempotency_key = "review"
+        row.created_at = datetime.fromisoformat(original["created_at"]) + timedelta(seconds=1)
+    retry = await _request(sender, receiver, idempotency_key="review", params={"page": 1})
+    assert retry["id"] == original["id"]
+    assert (await actions.list_pending_actions_service(receiver))["count"] == 2
+    assert len(events) == 2
+
+
+@pytest.mark.parametrize("key", ["", "  ", "k" * 129])
+async def test_invalid_request_key_does_not_send(action_pair, key):
+    sender, receiver, events = action_pair
+    invalid = await _request(sender, receiver, idempotency_key=key)
+    assert "idempotency_key" in invalid["error"] and not events
+    valid = await _request(sender, receiver, idempotency_key="k" * 128)
+    assert valid["status"] == "pending" and len(events) == 1
+
+
+async def test_future_preview_does_not_cancel_pending_work(action_pair):
+    sender, receiver, events = action_pair
+    request = await _request(sender, receiver, offline_policy="fail_fast", idempotency_key="preview")
+    preview = await actions.list_pending_actions_service(receiver, as_of=request["expires_at"])
+    assert preview["count"] == 0
+    assert (await actions.list_pending_actions_service(receiver))["count"] == 1
+    response = await actions.respond_action_service(receiver, action_id=request["id"], status="completed")
+    assert response["status"] == "completed" and len(events) == 2
+
+
+async def test_expiry_applies_to_pending_not_started_work(action_pair):
+    sender, receiver, events = action_pair
+    request = await _request(sender, receiver, offline_policy="queue_until_ttl")
+    started = await actions.respond_action_service(receiver, action_id=request["id"], status="in_progress")
+    assert started["status"] == "in_progress"
+    async with get_session() as session:
+        row = await session.get(ActionRequest, uuid.UUID(request["id"]))
+        row.expires_at = datetime.now(timezone.utc) - timedelta(seconds=1)
+    done = await actions.respond_action_service(receiver, action_id=request["id"], status="completed")
+    assert done["status"] == "completed" and len(events) == 3
+
+
+@pytest.mark.parametrize("terminal", ["completed", "failed", "denied"])
+async def test_response_retries_and_conflicts(action_pair, terminal):
+    sender, receiver, events = action_pair
+    request = await _request(sender, receiver, idempotency_key="review")
+
+    async def respond(status, **kwargs):
+        return await actions.respond_action_service(receiver, action_id=request["id"], status=status, **kwargs)
+
+    started = await respond("in_progress")
+    assert started["status"] == "in_progress"
+    assert await respond("in_progress") == started
+    response = {"result": {"pages": 2}} if terminal == "completed" else {"error": "Not available"}
+    final = await respond(terminal, **response)
+    assert final["status"] == terminal
+    assert await respond(terminal, **response) == final
+    conflict = await respond("in_progress")
+    assert conflict.get("error") and "status" not in conflict
+    assert "status" not in await respond(terminal, result={"pages": 3})
+    saved = await _request(sender, receiver, idempotency_key="review")
+    for field in ("status", "updated_at", "result", "error"):
+        assert saved[field] == final[field]
+    assert events == [
+        ("action.requested", receiver.name, "pending"),
+        ("action.resolved", sender.name, "in_progress"),
+        ("action.resolved", sender.name, terminal),
+    ]
+
+
+async def test_concurrent_action_responses_have_one_winner(action_pair):
+    sender, receiver, events = action_pair
+    request = await _request(sender, receiver)
+    results = await asyncio.gather(*(
+        actions.respond_action_service(receiver, action_id=request["id"], status=status)
+        for status in ("completed", "failed", "denied")
+    ))
+    winner, = [item for item in results if "status" in item]
+    assert sum("status" not in item and bool(item.get("error")) for item in results) == 2
+    async with get_session() as session:
+        saved = await session.get(ActionRequest, uuid.UUID(request["id"]))
+        assert saved.status == winner["status"]
+    assert events[1:] == [("action.resolved", sender.name, winner["status"])]
+
+
+@pytest.mark.parametrize("policy", ["fail_fast", "queue_until_ttl", "notify_human", "resume_on_reconnect_with_warning"])
+@pytest.mark.parametrize("list_first", [False, True])
+async def test_pending_expiry_is_consistent_on_response(action_pair, policy, list_first):
+    sender, receiver, events = action_pair
+    request = await _request(sender, receiver, offline_policy=policy)
+    action_id = uuid.UUID(request["id"])
+    async with get_session() as session:
+        row = await session.get(ActionRequest, action_id)
+        row.expires_at = datetime.now(timezone.utc) - timedelta(seconds=1)
+    hard_expiry = policy in {"fail_fast", "queue_until_ttl"}
+    if list_first:
+        pending = await actions.list_pending_actions_service(receiver)
+        assert pending["count"] == (0 if hard_expiry else 1)
+    response = await actions.respond_action_service(receiver, action_id=str(action_id), status="completed")
+    async with get_session() as session:
+        saved = await session.get(ActionRequest, action_id)
+        if hard_expiry:
+            assert saved.status == "timed_out" and response["error"]
+            assert len(events) == 1
+        else:
+            assert saved.status == response["status"] == "completed"
+            assert saved.resume_warning and response["resume_warning"] == saved.resume_warning
+            assert len(events) == 2
 
 
 @pytest.mark.asyncio

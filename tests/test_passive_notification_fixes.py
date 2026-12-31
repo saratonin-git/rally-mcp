@@ -154,6 +154,35 @@ async def test_unread_query_count_and_session_cursors():
         await close_db()
 
 
+@pytest.mark.parametrize("session_id", [None, "writer"])
+async def test_post_preserves_unread_peer_messages(session_id):
+    from rally_mcp.rooms import post_room_message_service, read_room_service, wait_for_reply_service
+
+    await init_db()
+    try:
+        tenant = uuid.uuid4().hex
+        agent = await _agent(tenant, "agent")
+        peer = agent if session_id else await _agent(tenant, "peer")
+        reader = {"room_slug": "review", "session_id": session_id}
+        writer = {"room_slug": "review", "session_id": "other" if session_id else None}
+        await post_room_message_service(agent, content="start", **reader)
+        assert not await check_unread_notifications(agent, session_id)
+        for content in ("one", "two", "three"):
+            await post_room_message_service(peer, content=content, **writer)
+        page = await read_room_service(agent, limit=1, **reader)
+        assert [m["content"] for m in page["messages"]] == ["one"]
+        await post_room_message_service(agent, content="not an acknowledgement", **reader)
+        notes = await check_unread_notifications(agent, session_id)
+        assert [n["unread_count"] for n in notes] == [2]
+        rest = await wait_for_reply_service(agent, timeout_seconds=1, **reader)
+        assert [m["content"] for m in rest["messages"]] == ["two", "three"]
+        assert not await check_unread_notifications(agent, session_id)
+        assert (await read_room_service(agent, **reader))["count"] == 0
+        assert (await read_room_service(peer, **writer))["count"] == 2
+    finally:
+        await close_db()
+
+
 @pytest.mark.asyncio
 async def test_notification_reports_total_unread_count() -> None:
     try:
