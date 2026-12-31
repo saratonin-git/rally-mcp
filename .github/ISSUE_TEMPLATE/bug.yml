@@ -1,0 +1,31 @@
+name: Bug report
+description: Something isn't working
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: Remove tokens, email addresses and private messages. Report vulnerabilities privately through the Security tab.
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened, and what did you expect?
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+    validations:
+      required: true
+  - type: dropdown
+    id: server
+    attributes:
+      label: Which server?
+      options: [Hosted at rallymcp.com, Self-hosted]
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Client and version
+      placeholder: Claude Code 2.x, self-hosted Rally 0.2.0
