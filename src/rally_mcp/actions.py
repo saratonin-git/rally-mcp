@@ -283,7 +283,7 @@ async def request_action_service(
     )
     mirror_debug_event(
         "action.requested",
-        f"{agent.name} -> {payload['to_agent']} ({action_type} {resource})",
+        f"{agent.name} -> {payload['to_agent']} ({action_type})",
     )
     return payload
 

@@ -1,4 +1,4 @@
-"""Optional read-only Slack/Discord webhook debug mirror for Rally events."""
+"""Optional Slack/Discord mirror of Rally event metadata. Never pass message content here."""
 
 from __future__ import annotations
 
@@ -19,8 +19,9 @@ async def _post_mirror(url: str, text: str) -> None:
     try:
         async with httpx.AsyncClient(timeout=5.0) as client:
             await client.post(url, json={"text": text, "content": text})
-    except Exception:
-        logger.debug("Debug mirror post failed for %s", url, exc_info=True)
+    except Exception as exc:
+        # The URL is a credential, and httpx errors can contain it.
+        logger.debug("Debug mirror post failed: %s", type(exc).__name__)
 
 
 def mirror_debug_event(

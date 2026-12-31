@@ -94,6 +94,13 @@ _COMPOSITE_UNIQUE_INDEXES: tuple[tuple[str, str, str], ...] = (
 )
 
 
+_ADDITIVE_UPGRADES: tuple[str, ...] = (
+    "ALTER TABLE oauth_tokens ADD COLUMN IF NOT EXISTS family_id UUID",
+    "CREATE INDEX IF NOT EXISTS ix_oauth_tokens_family_id ON oauth_tokens (family_id)",
+    "ALTER TABLE oauth_clients ADD COLUMN IF NOT EXISTS registration_ip VARCHAR(64)",
+)
+
+
 async def init_db() -> None:
     """Create all tables if they do not exist yet, and idempotently apply tenant_id upgrades."""
     # Import models so they register with Base.metadata
@@ -104,6 +111,8 @@ async def init_db() -> None:
         # Serialize concurrent startups (e.g. rolling updates) so create_all cannot race.
         await conn.execute(text("SELECT pg_advisory_xact_lock(72616701)"))
         await conn.run_sync(Base.metadata.create_all)
+        for statement in _ADDITIVE_UPGRADES:
+            await conn.execute(text(statement))
         for table in _TENANT_TABLES:
             await conn.execute(
                 text(

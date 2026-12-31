@@ -65,6 +65,10 @@ def oauth_env(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setattr(settings, "rally_base_url", "https://rallymcp.com")
     monkeypatch.setattr(settings, "rally_oauth_issuer_url", None)
     monkeypatch.setattr(settings, "rally_oauth_allowed_emails", "")
+    # The in-process test client connects from 127.0.0.1; treat it as the proxy.
+    monkeypatch.setattr(settings, "rally_trusted_proxies", "127.0.0.1")
+    monkeypatch.setattr(settings, "rally_client_ip_header", "cf-connecting-ip")
+    monkeypatch.setattr(settings, "rally_oauth_register_ip_hourly_limit", 0)
     monkeypatch.setattr(settings, "rally_oauth_otp_max_attempts", 3)
     monkeypatch.setattr(settings, "rally_oauth_otp_email_rate_limit", 5)
     monkeypatch.setattr(settings, "rally_oauth_otp_ip_rate_limit", 15)
@@ -302,7 +306,7 @@ async def test_full_flow_pkce_hashed_tokens_refresh_and_revoke(oauth_env: Memory
             start = await client.post(
                 "/oauth/login/start",
                 data={"tx": tx, "csrf": csrf, "email": email},
-                headers={"CF-Connecting-IP": f"198.51.100.{suffix}"},
+                headers={"CF-Connecting-IP": f"2001:db8:4::{suffix[:4]}"},
             )
             assert start.status_code == 200
             otp = _extract_otp(oauth_env.sent[-1].text)
@@ -465,7 +469,7 @@ async def test_otp_attempts_expiry_rate_limits_and_allowlist(
             assert denied.status_code == 403
             assert len(oauth_env.sent) == 0
 
-            ip_hdr = {"CF-Connecting-IP": f"203.0.113.{suffix}"}
+            ip_hdr = {"CF-Connecting-IP": f"2001:db8:1::{suffix[:4]}"}
             # Allowed email succeeds
             allowed_email = f"member@team-{suffix}.test"
             start1 = await client.post(
@@ -518,7 +522,7 @@ async def test_otp_attempts_expiry_rate_limits_and_allowlist(
 
             # IP rate limit across distinct allowed emails
             monkeypatch.setattr(settings, "rally_oauth_otp_ip_rate_limit", 2)
-            ip_burst = {"CF-Connecting-IP": f"192.0.2.{suffix}"}
+            ip_burst = {"CF-Connecting-IP": f"2001:db8:2::{suffix[:4]}"}
             for idx in range(2):
                 ok = await client.post(
                     "/oauth/login/start",
@@ -564,7 +568,7 @@ async def test_tenant_isolation_multi_client_and_existing_bearer_tokens(oauth_en
                 c_cursor = await _register_client(client, client_name="Cursor")
                 c_bob = await _register_client(client, client_name="Claude")
 
-                iso_ip = f"198.18.0.{suffix}"
+                iso_ip = f"2001:db8:3::{suffix[:4]}"
                 alice_claude = await _complete_oauth_login(
                     client, oauth_env, client_id=c_claude["client_id"], email=alice_email, client_ip=iso_ip
                 )
@@ -920,7 +924,7 @@ async def test_console_mailer_never_logs_code(caplog: pytest.LogCaptureFixture, 
 
 
 @pytest.mark.asyncio
-async def test_client_ip_uses_only_cf_connecting_ip(oauth_env: MemoryMailer, monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_client_ip_ignores_unconfigured_proxy_header(oauth_env: MemoryMailer, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(settings, "rally_oauth_otp_ip_rate_limit", 2)
     app = create_app()
     async with app.router.lifespan_context(app):
@@ -928,7 +932,7 @@ async def test_client_ip_uses_only_cf_connecting_ip(oauth_env: MemoryMailer, mon
             reg = await _register_client(client, client_name="IP Test")
             tx, csrf, _ = await _start_login(client, reg["client_id"])
             suffix = uuid.uuid4().hex[:6]
-            # Spoofed X-Forwarded-For must not create new buckets: all land in "direct".
+            # Spoofed X-Forwarded-For must not create new buckets: all share the peer bucket.
             codes = []
             for i in range(3):
                 r = await client.post(

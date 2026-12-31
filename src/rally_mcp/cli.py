@@ -175,7 +175,10 @@ def main(argv: list[str] | None = None) -> None:
     elif args.command == "list-agents":
         asyncio.run(_cmd_list_agents(tenant_id=args.tenant))
     elif args.command == "serve":
-        uvicorn.run("rally_mcp.app:app", host=args.host, port=args.port, log_level="info")
+        uvicorn.run("rally_mcp.app:app", host=args.host, port=args.port, log_level="info",
+            # Rally applies RALLY_TRUSTED_PROXIES itself and needs the real socket peer.
+            proxy_headers=False,
+        )
     else:
         parser.print_help()
         sys.exit(1)

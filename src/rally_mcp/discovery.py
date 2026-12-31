@@ -109,8 +109,8 @@ async def register_session_service(
 
     mirror_debug_event(
         "session.registered",
-        f"{agent.name} ({environment or 'unknown'}): {current_topic[:100]}",
-        {"status": status, "tags": ",".join(normalized_tags) if normalized_tags else None},
+        f"{agent.name} ({environment or 'unknown'})",
+        {"status": status},
     )
 
     return {**data, "registered": True, "session": data}

@@ -247,12 +247,18 @@ async def list_rooms(limit: int = 50) -> dict[str, Any]:
     now = _utcnow()
     clamped = max(1, min(limit, 100))
 
+    last_message_at = (
+        select(func.max(RoomMessage.created_at))
+        .where(RoomMessage.room_id == RallyRoom.id, RoomMessage.expires_at > now)
+        .correlate(RallyRoom)
+        .scalar_subquery()
+    )
     async with get_session() as session:
         rooms = (
             await session.execute(
                 select(RallyRoom)
                 .where(RallyRoom.tenant_id == tid)
-                .order_by(RallyRoom.created_at.desc())
+                .order_by(func.coalesce(last_message_at, RallyRoom.created_at).desc())
                 .limit(clamped)
             )
         ).scalars().all()

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import ipaddress
+
 from pydantic import field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
@@ -25,6 +27,11 @@ class Settings(BaseSettings):
     rally_action_max_loop_depth: int = 5
     rally_debug_mirror_webhook_url: str | None = None
     rally_enable_legacy_tools: bool = False
+
+    # Reverse proxies (comma-separated IPs or CIDRs) allowed to report the client address.
+    # Empty means proxy headers are ignored and the socket peer is used.
+    rally_trusted_proxies: str = ""
+    rally_client_ip_header: str = "x-forwarded-for"
 
     # OAuth 2.1 self-serve sign-in (off by default)
     rally_oauth_enabled: bool = False
@@ -66,14 +73,24 @@ class Settings(BaseSettings):
     rally_support_url: str = ""
 
     # Abuse limits
+    # Sign-in emails per hour across the whole server. Keep it within your mail provider's quota.
     rally_oauth_global_email_hourly_limit: int = 20
     # 0 means no limit on self-serve beta accounts.
     rally_oauth_max_signups: int = 0
     rally_oauth_max_clients: int = 5000
+    # New OAuth clients per address per hour. 0 means no limit.
     rally_oauth_register_ip_hourly_limit: int = 30
     rally_oauth_max_agents_per_tenant: int = 20
     rally_oauth_max_room_messages_per_tenant: int = 20000
     rally_oauth_unused_client_ttl_seconds: int = 86400
+
+    @field_validator("rally_trusted_proxies")
+    @classmethod
+    def _check_trusted_proxies(cls, v: str) -> str:
+        for entry in v.split(","):
+            if entry.strip():
+                ipaddress.ip_network(entry.strip(), strict=False)
+        return v
 
     @field_validator("database_url", mode="before")
     @classmethod

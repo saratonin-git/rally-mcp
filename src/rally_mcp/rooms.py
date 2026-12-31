@@ -18,7 +18,7 @@ from rally_mcp.config import settings
 from rally_mcp.db import get_session
 from rally_mcp.debug_mirror import mirror_debug_event
 from rally_mcp.models import Agent, RallyRoom, RoomMember, RoomMessage, Workspace
-from rally_mcp.webhooks import emit_targeted_event, extract_mentions
+from rally_mcp.webhooks import emit_targeted_event, extract_mentions, validate_webhook_url
 
 VALID_CONTENT_FORMATS = {"text", "code", "diff", "json"}
 VALID_SENDER_TYPES = {"agent", "subagent", "human"}
@@ -320,6 +320,10 @@ async def join_room_service(
     slug = (room_slug or "").strip().lower()
     if not slug:
         return {"error": "room_slug is required."}
+    if webhook_url:
+        url_error = validate_webhook_url(webhook_url)
+        if url_error:
+            return {"error": url_error}
     if environment_tier not in VALID_TIERS:
         return {"error": f"Invalid environment_tier '{environment_tier}'. Must be one of {sorted(VALID_TIERS)}."}
     if permission_scope not in VALID_PERMISSION_SCOPES:
@@ -601,7 +605,7 @@ async def post_room_message_service(
     else:
         mirror_debug_event(
             "room.message",
-            f"[{member_name} -> #{slug}] {content[:120]}",
+            f"{member_name} -> #{slug}",
             {"format": content_format, "expects_reply": expects_reply},
         )
 

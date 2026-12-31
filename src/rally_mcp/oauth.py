@@ -5,10 +5,13 @@ from __future__ import annotations
 import hashlib
 import hmac
 import html
+import ipaddress
 import re
 import secrets
 import uuid
+from contextvars import ContextVar
 from datetime import datetime, timedelta, timezone
+from typing import Any
 from urllib.parse import urlencode, urlparse
 
 from fastapi import FastAPI, Form, Request
@@ -118,16 +121,77 @@ def _validate_redirect_uri(uri: str) -> None:
             )
 
 
-def _client_ip(request: Request) -> str:
-    """Client IP for rate limiting, taken only from Cloudflare's CF-Connecting-IP.
+def _parse_ip(value: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
+    try:
+        ip = ipaddress.ip_address(value.strip())
+    except ValueError:
+        return None
+    return getattr(ip, "ipv4_mapped", None) or ip
 
-    X-Forwarded-For is client-controlled and deliberately ignored. Requests that do
-    not arrive through Cloudflare share one "direct" bucket.
+
+def _is_trusted_proxy(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    entries = [e.strip() for e in settings.rally_trusted_proxies.split(",") if e.strip()]
+    return any(ip in ipaddress.ip_network(entry, strict=False) for entry in entries)
+
+
+def _client_ip(request: Request) -> str:
+    """Client address for rate limiting.
+
+    The configured header is read only when the socket peer is a trusted proxy. The header is
+    walked from the right, skipping trusted proxies, because clients can forge the left side.
     """
-    cf_ip = request.headers.get("cf-connecting-ip", "").strip()
-    if cf_ip and len(cf_ip) <= 64 and all(c in "0123456789abcdefABCDEF:." for c in cf_ip):
-        return cf_ip.lower()
-    return "direct"
+    peer = _parse_ip(request.client.host) if request.client else None
+    if peer is None:
+        return "unknown"
+    if not _is_trusted_proxy(peer):
+        return str(peer)
+    raw = ",".join(request.headers.getlist(settings.rally_client_ip_header))
+    current = peer
+    for part in reversed(raw.split(",")):
+        ip = _parse_ip(part)
+        if ip is None:
+            break
+        current = ip
+        if not _is_trusted_proxy(ip):
+            break
+    return str(current)
+
+
+_request_ip_var: ContextVar[str | None] = ContextVar("rally_request_ip", default=None)
+
+
+class ClientIPMiddleware:
+    """Expose the client address to the OAuth provider, which never sees the request."""
+
+    def __init__(self, app: Any) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        token = _request_ip_var.set(_client_ip(Request(scope)))
+        try:
+            await self.app(scope, receive, send)
+        finally:
+            _request_ip_var.reset(token)
+
+
+async def _lock_family(session: Any, family_id: uuid.UUID) -> None:
+    """Serialize rotation and revocation so a new token cannot slip past a family revocation."""
+    await session.execute(
+        text("SELECT pg_advisory_xact_lock(hashtextextended(:family, 0))"), {"family": str(family_id)}
+    )
+
+
+async def _revoke_family(family_id: uuid.UUID) -> None:
+    async with get_session() as session:
+        await _lock_family(session, family_id)
+        await session.execute(
+            update(OAuthTokenRecord)
+            .where(OAuthTokenRecord.family_id == family_id, OAuthTokenRecord.revoked_at.is_(None))
+            .values(revoked_at=_utcnow())
+        )
 
 
 def redirect_display_host(uri: str) -> str:
@@ -253,7 +317,20 @@ class RallyOAuthProvider(
             await session.execute(text("SELECT pg_advisory_xact_lock(72616702)"))
             total_clients = (await session.execute(select(func.count(OAuthClient.client_id)))).scalar_one()
             clients_full = total_clients >= settings.rally_oauth_max_clients
-            if not clients_full:
+            request_ip = _request_ip_var.get()
+            ip_limit = settings.rally_oauth_register_ip_hourly_limit
+            ip_limited = False
+            if request_ip and ip_limit > 0:
+                recent = (
+                    await session.execute(
+                        select(func.count(OAuthClient.client_id)).where(
+                            OAuthClient.registration_ip == request_ip,
+                            OAuthClient.created_at > _utcnow() - timedelta(hours=1),
+                        )
+                    )
+                ).scalar_one()
+                ip_limited = recent >= ip_limit
+            if not clients_full and not ip_limited:
                 session.add(
                     OAuthClient(
                         client_id=client_info.client_id,
@@ -267,11 +344,12 @@ class RallyOAuthProvider(
                         response_types=list(client_info.response_types or ["code"]),
                         scope=client_info.scope,
                         metadata_=dumped,
+                        registration_ip=request_ip,
                     )
                 )
         # Raise outside the session: get_session rolls back on exceptions, and the SDK's
         # RegistrationError is a frozen dataclass that cannot carry a traceback assignment.
-        if clients_full:
+        if clients_full or ip_limited:
             raise RegistrationError(
                 "invalid_client_metadata",
                 "Client registration limit reached. Please try again later.",
@@ -371,6 +449,7 @@ class RallyOAuthProvider(
                 raise TokenError("invalid_grant", "Authorization code is invalid or already used")
 
             scopes = list(row.scopes or DEFAULT_SCOPES)
+            family_id = uuid.uuid4()
             session.add(
                 OAuthTokenRecord(
                     token_hash=hash_token(access_token),
@@ -381,6 +460,7 @@ class RallyOAuthProvider(
                     scopes=scopes,
                     resource=row.resource,
                     expires_at=access_expires,
+                    family_id=family_id,
                 )
             )
             session.add(
@@ -393,6 +473,7 @@ class RallyOAuthProvider(
                     scopes=scopes,
                     resource=row.resource,
                     expires_at=refresh_expires,
+                    family_id=family_id,
                 )
             )
 
@@ -413,24 +494,25 @@ class RallyOAuthProvider(
         now = _utcnow()
         async with get_session() as session:
             row = await session.get(OAuthTokenRecord, token_hash)
-            if (
-                row is None
-                or row.token_type != "refresh"
-                or row.client_id != client.client_id
-                or row.revoked_at is not None
-                or row.expires_at <= now
-            ):
+            if row is None or row.token_type != "refresh" or row.client_id != client.client_id:
                 return None
-            return RallyRefreshToken(
-                token=refresh_token,
-                client_id=row.client_id,
-                scopes=list(row.scopes or DEFAULT_SCOPES),
-                expires_at=int(row.expires_at.timestamp()),
-                resource=row.resource,
-                subject=str(row.user_id),
-                user_id=row.user_id,
-                agent_id=row.agent_id,
-            )
+            reused_family = row.family_id if row.revoked_at is not None else None
+            if row.revoked_at is None and row.expires_at > now:
+                return RallyRefreshToken(
+                    token=refresh_token,
+                    client_id=row.client_id,
+                    scopes=list(row.scopes or DEFAULT_SCOPES),
+                    expires_at=int(row.expires_at.timestamp()),
+                    resource=row.resource,
+                    subject=str(row.user_id),
+                    user_id=row.user_id,
+                    agent_id=row.agent_id,
+                )
+        if reused_family is not None:
+            # A rotated token came back, so it may be stolen: end every token from that sign-in.
+            logger.warning("Refresh token reuse detected; revoking token family")
+            await _revoke_family(reused_family)
+        return None
 
     async def exchange_refresh_token(
         self,
@@ -447,12 +529,18 @@ class RallyOAuthProvider(
         granted_scopes = list(scopes) if scopes else list(refresh_token.scopes or DEFAULT_SCOPES)
 
         async with get_session() as session:
-            stmt = (
-                select(OAuthTokenRecord)
-                .where(OAuthTokenRecord.token_hash == old_hash)
-                .with_for_update()
-            )
-            row = (await session.execute(stmt)).scalar_one_or_none()
+            row = await session.get(OAuthTokenRecord, old_hash)
+            # Tokens from before families existed get one on their first rotation.
+            family_id = (row.family_id if row is not None else None) or uuid.uuid4()
+            await _lock_family(session, family_id)
+            row = (
+                await session.execute(
+                    select(OAuthTokenRecord)
+                    .where(OAuthTokenRecord.token_hash == old_hash)
+                    .with_for_update()
+                    .execution_options(populate_existing=True)
+                )
+            ).scalar_one_or_none()
             if (
                 row is None
                 or row.token_type != "refresh"
@@ -463,6 +551,7 @@ class RallyOAuthProvider(
                 raise TokenError("invalid_grant", "Refresh token is invalid or revoked")
             # Rotate refresh token on every exchange.
             row.revoked_at = now
+            row.family_id = family_id
 
             session.add(
                 OAuthTokenRecord(
@@ -474,6 +563,7 @@ class RallyOAuthProvider(
                     scopes=granted_scopes,
                     resource=row.resource,
                     expires_at=access_expires,
+                    family_id=family_id,
                 )
             )
             session.add(
@@ -486,6 +576,7 @@ class RallyOAuthProvider(
                     scopes=granted_scopes,
                     resource=row.resource,
                     expires_at=refresh_expires,
+                    family_id=family_id,
                 )
             )
 
@@ -521,12 +612,14 @@ class RallyOAuthProvider(
             )
 
     async def revoke_token(self, token: RallyAccessToken | RallyRefreshToken) -> None:
-        token_hash = hash_token(token.token)
-        now = _utcnow()
+        """Revoke a token and everything else issued from the same sign-in."""
         async with get_session() as session:
-            row = await session.get(OAuthTokenRecord, token_hash)
-            if row is not None and row.revoked_at is None:
-                row.revoked_at = now
+            row = await session.get(OAuthTokenRecord, hash_token(token.token))
+            family_id = row.family_id if row is not None else None
+            if row is not None and family_id is None and row.revoked_at is None:
+                row.revoked_at = _utcnow()
+        if family_id is not None:
+            await _revoke_family(family_id)
 
 
 class SignupLimitError(RuntimeError):
@@ -835,6 +928,7 @@ async def oauth_cleanup_loop(interval_seconds: float = 900.0) -> None:
 def mount_oauth_routes(application: FastAPI, provider: RallyOAuthProvider | None = None) -> RallyOAuthProvider:
     """Attach MCP OAuth 2.1 metadata, DCR, authorize/token/revoke, and email-OTP routes."""
     oauth_provider = provider or RallyOAuthProvider()
+    application.add_middleware(ClientIPMiddleware)
     issuer = AnyHttpUrl(get_issuer_url())
     resource = AnyHttpUrl(get_resource_url())
 

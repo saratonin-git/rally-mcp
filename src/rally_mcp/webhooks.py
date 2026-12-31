@@ -6,10 +6,12 @@ import asyncio
 import hashlib
 import hmac
 import inspect
+import ipaddress
 import json
 import logging
 import re
 import secrets
+import socket
 import time
 import uuid
 from datetime import datetime, timezone
@@ -65,8 +67,62 @@ def generate_webhook_secret() -> str:
     return f"whsec_{secrets.token_urlsafe(32)}"
 
 
+_LOCAL_HOSTS = {"127.0.0.1", "localhost", "::1"}
+_NAT64_PREFIX = ipaddress.ip_network("64:ff9b::/96")
+
+
+class BlockedAddressError(Exception):
+    """The webhook host does not resolve exclusively to public addresses."""
+
+
+def _is_public_ip(value: str) -> bool:
+    try:
+        ip = ipaddress.ip_address(value.split("%", 1)[0])
+    except ValueError:
+        return False
+    if isinstance(ip, ipaddress.IPv6Address):
+        # Unwrap IPv4 addresses embedded in IPv6 so they cannot bypass the check.
+        embedded = ip.ipv4_mapped or ip.sixtofour
+        if embedded is None and ip in _NAT64_PREFIX:
+            embedded = ipaddress.IPv4Address(int(ip) & 0xFFFFFFFF)
+        if embedded is not None:
+            ip = embedded
+    return ip.is_global and not ip.is_multicast and not ip.is_reserved
+
+
+def _local_webhooks_allowed(host: str) -> bool:
+    return settings.rally_allow_insecure_webhooks and host in _LOCAL_HOSTS
+
+
+async def _resolve_host(host: str, port: int) -> list[str]:
+    infos = await asyncio.get_running_loop().getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    return list(dict.fromkeys(info[4][0] for info in infos))
+
+
+async def _pin_request(url: str) -> tuple[httpx.URL, dict[str, str], dict[str, Any]]:
+    """Resolve once, reject non-public addresses, and target the checked IP directly.
+
+    Connecting to the checked address means a second DNS lookup cannot swap in a private one.
+    TLS still verifies the certificate against the original hostname.
+    """
+    parsed = httpx.URL(url)
+    host = parsed.host.lower()
+    addresses = await _resolve_host(host, parsed.port or (443 if parsed.scheme == "https" else 80))
+    if not addresses:
+        raise BlockedAddressError("Webhook host did not resolve.")
+    if not _local_webhooks_allowed(host) and not all(_is_public_ip(a) for a in addresses):
+        raise BlockedAddressError("Webhook host resolves to a non-public address.")
+    # Prefer IPv4, since many container networks have no IPv6 route.
+    address = next((a for a in addresses if ":" not in a), addresses[0])
+    return (
+        parsed.copy_with(host=address),
+        {"Host": parsed.netloc.decode("ascii")},
+        {"sni_hostname": parsed.raw_host.decode("ascii")},
+    )
+
+
 def validate_webhook_url(url: str) -> str | None:
-    """Validate that a webhook URL is a valid HTTPS URL (or localhost HTTP when allowed)."""
+    """Check a webhook URL's form. Resolved addresses are checked again on every delivery."""
     url = (url or "").strip()
     if not url:
         return "Webhook URL is required."
@@ -75,9 +131,20 @@ def validate_webhook_url(url: str) -> str | None:
     host = (parsed.hostname or "").lower()
     if not host:
         return "Webhook URL must include a valid hostname."
-    if scheme == "https":
+    if parsed.username or parsed.password:
+        return "Webhook URL must not contain credentials."
+    if scheme in {"http", "https"} and _local_webhooks_allowed(host):
         return None
-    if scheme == "http" and settings.rally_allow_insecure_webhooks and host in {"127.0.0.1", "localhost"}:
+    if host.rstrip(".") == "localhost" or host.rstrip(".").endswith(".localhost"):
+        return "Webhook URL must point to a public address."
+    try:
+        ipaddress.ip_address(host)
+    except ValueError:
+        pass
+    else:
+        if not _is_public_ip(host):
+            return "Webhook URL must point to a public address."
+    if scheme == "https":
         return None
     return "Webhook URL must use https://."
 
@@ -154,6 +221,10 @@ def _get_http_client() -> httpx.AsyncClient:
         kwargs: dict[str, Any] = {
             "timeout": httpx.Timeout(settings.rally_webhook_timeout),
             "follow_redirects": False,
+            # Environment proxies would do their own DNS lookup and bypass the address check.
+            "trust_env": False,
+            # Requests target IPs, so never reuse a connection verified for another hostname.
+            "limits": httpx.Limits(max_keepalive_connections=0),
         }
         if _http_transport_override is not None:
             kwargs["transport"] = _http_transport_override
@@ -262,14 +333,26 @@ async def _send_once(
     if auth_header_name and auth_header_value:
         headers[auth_header_name] = auth_header_value
 
+    problem = validate_webhook_url(url)
+    if problem:
+        return False, None, f"Blocked: {problem}"
     client = _get_http_client()
     try:
-        resp = await client.post(url, content=raw_body.encode("utf-8"), headers=headers)
+        target: httpx.URL | str = url
+        extensions: dict[str, Any] = {}
+        if _http_transport_override is None:
+            target, host_header, extensions = await _pin_request(url)
+            headers.update(host_header)
+        resp = await client.post(
+            target, content=raw_body.encode("utf-8"), headers=headers, extensions=extensions
+        )
         if 200 <= resp.status_code < 300:
             return True, resp.status_code, None
         snippet = (resp.text or "").strip()[:300]
         err = f"HTTP {resp.status_code}" + (f": {snippet}" if snippet else "")
         return False, resp.status_code, err
+    except BlockedAddressError as exc:
+        return False, None, f"Blocked: {exc}"
     except httpx.TimeoutException as exc:
         return False, None, f"Timeout: {exc}"
     except httpx.HTTPError as exc:

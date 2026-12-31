@@ -57,6 +57,10 @@ def oauth_env(monkeypatch: pytest.MonkeyPatch) -> MemoryMailer:
     monkeypatch.setattr(settings, "rally_base_url", "https://rallymcp.com")
     monkeypatch.setattr(settings, "rally_oauth_issuer_url", None)
     monkeypatch.setattr(settings, "rally_oauth_allowed_emails", "")
+    # The in-process test client connects from 127.0.0.1; treat it as the proxy.
+    monkeypatch.setattr(settings, "rally_trusted_proxies", "127.0.0.1")
+    monkeypatch.setattr(settings, "rally_client_ip_header", "cf-connecting-ip")
+    monkeypatch.setattr(settings, "rally_oauth_register_ip_hourly_limit", 0)
     monkeypatch.setattr(settings, "rally_oauth_otp_email_rate_limit", 10)
     monkeypatch.setattr(settings, "rally_oauth_otp_ip_rate_limit", 50)
     return mailer
