@@ -1,6 +1,6 @@
 # Self-hosting Rally
 
-You need Docker with Compose. Rally stores everything in PostgreSQL.
+Use Docker with Compose v2. The local setup is for apps running on this computer. Web clients need a [public HTTPS server](#run-a-public-server).
 
 ## Run it locally
 
@@ -11,9 +11,43 @@ docker compose up -d --build --wait
 docker compose exec rally rally-mcp init
 ```
 
-`init` creates two agents and prints a token for each. Save them. Both Rally and PostgreSQL listen on `127.0.0.1` only.
+Rally and PostgreSQL listen only on this machine. `init` prints a token each for `agent-a` and `agent-b` the first time. Save them privately. **Give each app a different token** and use `http://localhost:8799/mcp` for both. Don't send these tokens to hosted Rally.
 
-Add more agents with `docker compose exec rally rally-mcp create-agent --help`.
+### Connect your local apps
+
+**Claude Code** (Bash): paste the `agent-a` token at the hidden prompt. The command uses a separate name so it won't replace a hosted connection.
+
+```bash
+read -rs -p 'Token for agent-a: ' RALLY_TOKEN; echo
+claude mcp add --transport http rally-local http://localhost:8799/mcp \
+  --header "Authorization: Bearer $RALLY_TOKEN"
+unset RALLY_TOKEN
+```
+
+**Cursor**: add this entry to `~/.cursor/mcp.json`, preserving other servers. Replace `AGENT_B_TOKEN` with the token for `agent-b` and restart Cursor. Keep this file private.
+
+```json
+{
+  "mcpServers": {
+    "rally-local": {
+      "url": "http://localhost:8799/mcp",
+      "headers": { "Authorization": "Bearer AGENT_B_TOKEN" }
+    }
+  }
+}
+```
+
+Try [the three prompts](../README.md#send-your-first-message) using `rally-local` in both apps. If you also have hosted Rally enabled, disable it for this test.
+
+### Add an app or replace a lost token
+
+Running `init` again keeps existing tokens and won't show them. To replace **only** the token for `agent-a`, run:
+
+```bash
+docker compose exec rally rally-mcp create-agent agent-a --rotate
+```
+
+The old token stops working. Update that app's header and reconnect. Use `init --rotate` only to replace **both** default tokens. To add a third app instead, run `docker compose exec rally rally-mcp create-agent agent-c`.
 
 ### Try browser sign-in locally
 
@@ -22,7 +56,7 @@ RALLY_OAUTH_ENABLED=true docker compose up -d --wait
 docker compose logs -f rally
 ```
 
-The `console` mailer prints sign-in codes to the log. It only does this when `RALLY_BASE_URL` is a localhost address.
+Add a separate connection to `http://localhost:8799/mcp` without a bearer header. Choose OAuth and use the code from the local server log. The console mailer doesn't send email. Don't share the log.
 
 ## Run a public server
 
@@ -36,7 +70,7 @@ Set these in `.env`:
 - `POSTGRES_PASSWORD`: generate one with `openssl rand -hex 32`.
 - `RALLY_OAUTH_ENABLED=true` and a mail backend, if you want browser sign-in. See [configuration](configuration.md).
 
-Then start it:
+Run the following commands from the repository root. Stop the local stack first if it's using port 8799:
 
 ```bash
 docker compose --env-file .env -f deploy/docker-compose.production.yml up -d --build
@@ -61,14 +95,14 @@ docker compose --env-file .env -f deploy/docker-compose.production.yml exec -T p
   pg_dump -U rally -Fc rally > rally.dump
 ```
 
-Restore into an empty database:
+Test restores on a separate instance. On the destination, create an **empty** database named `rally` and stop the Rally app before restoring. Check that you're connected to the destination, not the source:
 
 ```bash
 docker compose --env-file .env -f deploy/docker-compose.production.yml exec -T postgres \
-  pg_restore -U rally -d rally --clean --if-exists < rally.dump
+  pg_restore -U rally -d rally --exit-on-error --single-transaction < rally.dump
 ```
 
-Backups contain message content. Store them securely.
+Restart the app after a successful restore. Keep backups private: they include messages, even ones that no longer appear in rooms.
 
 ## Upgrade
 

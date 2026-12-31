@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import json
 import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from mcp.server.mcpserver.exceptions import ToolError
-from sqlalchemy import select
+from sqlalchemy import select, text
+from sqlalchemy.orm.attributes import flag_modified
 
 from rally_mcp.config import settings
 from rally_mcp.db import get_session
@@ -33,16 +35,25 @@ def _iso(dt: datetime | None) -> str | None:
     return dt.isoformat() if dt is not None else None
 
 
-def _parse_iso(ts: str | None) -> datetime | None:
-    if not ts:
-        return None
-    raw = ts.strip()
-    if raw.endswith("Z"):
-        raw = raw[:-1] + "+00:00"
-    dt = datetime.fromisoformat(raw)
-    if dt.tzinfo is None:
-        dt = dt.replace(tzinfo=timezone.utc)
-    return dt
+def parse_timestamp(value: str, field: str) -> datetime:
+    try:
+        dt = datetime.fromisoformat(value.strip())
+    except ValueError:
+        raise ToolError(
+            f"{field} must be an ISO 8601 timestamp, e.g. 2026-01-01T12:00:00Z."
+        ) from None
+    return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+
+
+def _same_json(left: Any, right: Any) -> bool:
+    """Compare JSON like JSONB: object order is irrelevant and booleans aren't numbers."""
+    if isinstance(left, bool) or isinstance(right, bool):
+        return left is right
+    if isinstance(left, dict) and isinstance(right, dict):
+        return left.keys() == right.keys() and all(_same_json(v, right[k]) for k, v in left.items())
+    if isinstance(left, list) and isinstance(right, list):
+        return len(left) == len(right) and all(_same_json(a, b) for a, b in zip(left, right))
+    return left == right
 
 
 def _serialize_action(
@@ -150,6 +161,7 @@ async def request_action_service(
     loop_depth: int = 0,
     max_loop_depth: int | None = None,
     workspace_slug: str | None = None,
+    lookup_tool: str = "agents(action='find')",
 ) -> dict[str, Any]:
     effective_max_depth = (
         max_loop_depth if max_loop_depth is not None else settings.rally_action_max_loop_depth
@@ -172,14 +184,15 @@ async def request_action_service(
             )
         }
     if not to_agent or not to_agent.strip():
-        return {"error": "to_agent is required. Use agents(action='find') to discover available agents."}
+        return {"error": f"to_agent is required. Use {lookup_tool} to discover available agents."}
 
     effective_ttl = (
         ttl_seconds
         if ttl_seconds is not None and ttl_seconds > 0
         else settings.rally_action_default_ttl_seconds
     )
-    now = _utcnow()
+    if idempotency_key is not None and (not idempotency_key.strip() or len(idempotency_key) > 128):
+        return {"error": "idempotency_key must be nonblank and at most 128 characters."}
 
     tid = getattr(agent, "tenant_id", "default")
     async with get_session() as session:
@@ -204,31 +217,11 @@ async def request_action_service(
                 "error": (
                     f"Agent '{to_agent.strip()}' not found. "
                     f"Available agents: {available if available else '(none)'}. "
-                    f"Use agents(action='find') to discover agents by topic or capability."
+                    f"Use {lookup_tool} to find a connected agent."
                 ),
                 "available_agents": available,
-                "hint": "Try agents(action='find', query='<what you need>') to search by context.",
+                "hint": f"Try {lookup_tool} with a query, then pass the agent's name as to_agent.",
             }
-
-        if idempotency_key:
-            existing = (
-                await session.execute(
-                    select(ActionRequest).where(
-                        ActionRequest.tenant_id == tid,
-                        ActionRequest.from_agent == agent.name,
-                        ActionRequest.idempotency_key == idempotency_key,
-                    )
-                )
-            ).scalar_one_or_none()
-            if existing is not None:
-                requires_approval = await _compute_requires_human_approval(
-                    session,
-                    from_agent=existing.from_agent,
-                    to_agent=existing.to_agent,
-                    action_type=existing.action_type,
-                    tenant_id=tid,
-                )
-                return _serialize_action(existing, requires_human_approval=requires_approval)
 
         workspace_id = None
         if workspace_slug:
@@ -251,22 +244,55 @@ async def request_action_service(
             tenant_id=tid,
         )
 
+        request_params = dict(params or {})
+        fields = {
+            "workspace_id": workspace_id,
+            "to_agent": to_agent.strip(),
+            "action_type": action_type,
+            "resource": resource,
+            "instruction": instruction,
+            "ttl_seconds": effective_ttl,
+            "offline_policy": offline_policy,
+            "loop_depth": loop_depth,
+            "max_loop_depth": effective_max_depth,
+        }
+        if idempotency_key:
+            # There may not be a row to lock yet. Coordinate all workers until
+            # commit, then look up the exact key in a fresh READ COMMITTED snapshot.
+            scope = json.dumps(["rally.action", tid, agent.name, idempotency_key])
+            await session.execute(
+                text("SELECT pg_advisory_xact_lock(hashtextextended(:scope, 0))"),
+                {"scope": scope},
+            )
+            existing = await session.scalar(
+                select(ActionRequest)
+                .where(
+                    ActionRequest.tenant_id == tid,
+                    ActionRequest.from_agent == agent.name,
+                    ActionRequest.idempotency_key == idempotency_key,
+                )
+                # Earlier versions could insert duplicates. Keep the first.
+                .order_by(ActionRequest.created_at, ActionRequest.id)
+                .limit(1)
+                .with_for_update()
+            )
+            if existing is not None:
+                if not _same_json(existing.params, request_params) or any(
+                    getattr(existing, name) != value for name, value in fields.items()
+                ):
+                    return {"error": "This idempotency_key was used for a different request. Use a new key."}
+                _apply_pending_expiry(existing, _utcnow())
+                return _serialize_action(existing, requires_human_approval=requires_approval)
+
+        now = _utcnow()
         action = ActionRequest(
+            **fields,
+            params=request_params,
             tenant_id=tid,
-            workspace_id=workspace_id,
             from_agent=agent.name,
-            to_agent=to_agent.strip(),
-            action_type=action_type,
-            resource=resource,
-            instruction=instruction,
-            params=dict(params or {}),
             idempotency_key=idempotency_key,
             status="pending",
-            ttl_seconds=effective_ttl,
-            offline_policy=offline_policy,
             expires_at=now + timedelta(seconds=effective_ttl),
-            loop_depth=loop_depth,
-            max_loop_depth=effective_max_depth,
             created_at=now,
             updated_at=now,
         )
@@ -288,13 +314,40 @@ async def request_action_service(
     return payload
 
 
+def pending_at(action: ActionRequest, at: datetime) -> tuple[bool, str | None]:
+    """Return pending visibility and any warning, without changing the request."""
+    if action.expires_at > at:
+        return True, action.resume_warning
+    if action.offline_policy in {"fail_fast", "queue_until_ttl"}:
+        return False, None
+    if action.resume_warning:
+        return True, action.resume_warning
+    warning = f"Action request exceeded its {action.ttl_seconds}s TTL"
+    if action.offline_policy == "notify_human":
+        return True, f"{warning}; human review recommended."
+    return True, f"{warning} (expired at {_iso(action.expires_at)}). Verify state before executing."
+
+
+def _apply_pending_expiry(action: ActionRequest, now: datetime) -> None:
+    """Apply the offline policy under a row lock. Started work may finish."""
+    if action.status != "pending":
+        return
+    visible, warning = pending_at(action, now)
+    if not visible:
+        action.status = "timed_out"
+        action.error = f"Action request expired after {action.ttl_seconds}s TTL."
+        action.updated_at = now
+    elif warning != action.resume_warning:
+        action.resume_warning = warning
+        action.updated_at = now
+
+
 async def list_pending_actions_service(
     agent: Agent,
     *,
     as_of: str | None = None,
 ) -> dict[str, Any]:
-    ref_time = _parse_iso(as_of) if as_of else _utcnow()
-    assert ref_time is not None
+    ref_time = parse_timestamp(as_of, "as_of") if as_of else _utcnow()
 
     tid = getattr(agent, "tenant_id", "default")
     async with get_session() as session:
@@ -306,33 +359,22 @@ async def list_pending_actions_service(
                     ActionRequest.to_agent == agent.name,
                     ActionRequest.status == "pending",
                 )
-                .order_by(ActionRequest.created_at.asc())
+                .order_by(ActionRequest.created_at, ActionRequest.id)
+                .with_for_update()
             )
         ).scalars().all()
 
         serialized: list[dict[str, Any]] = []
         for row in rows:
-            if row.expires_at <= ref_time:
-                if row.offline_policy == "resume_on_reconnect_with_warning":
-                    if not row.resume_warning:
-                        row.resume_warning = (
-                            f"Action request exceeded its {row.ttl_seconds}s TTL "
-                            f"(expired at {_iso(row.expires_at)}). Verify state before executing."
-                        )
-                        row.updated_at = _utcnow()
-                elif row.offline_policy in {"fail_fast", "queue_until_ttl"}:
-                    row.status = "timed_out"
-                    row.error = f"Action request expired after {row.ttl_seconds}s TTL."
-                    row.updated_at = _utcnow()
-                    continue
-                elif row.offline_policy == "notify_human":
-                    if not row.resume_warning:
-                        row.resume_warning = (
-                            f"Action request exceeded its {row.ttl_seconds}s TTL; human review recommended."
-                        )
-                        row.updated_at = _utcnow()
-
-            serialized.append(_serialize_action(row))
+            if as_of:
+                # A hypothetical future lookup must not expire a live request.
+                visible, warning = pending_at(row, ref_time)
+                if visible:
+                    serialized.append({**_serialize_action(row), "resume_warning": warning})
+            else:
+                _apply_pending_expiry(row, ref_time)
+                if row.status == "pending":
+                    serialized.append(_serialize_action(row))
 
     return {"actions": serialized, "count": len(serialized)}
 
@@ -363,7 +405,7 @@ async def respond_action_service(
                 select(ActionRequest).where(
                     ActionRequest.tenant_id == tid,
                     ActionRequest.id == action_uuid,
-                )
+                ).with_for_update()
             )
         ).scalar_one_or_none()
         if action is None:
@@ -375,12 +417,22 @@ async def respond_action_service(
                 f"may respond to this action request (caller is '{agent.name}')."
             )
 
+        now = _utcnow()
+        _apply_pending_expiry(action, now)
+        same_result = _same_json(action.result, result)
+        if action.status == status and same_result and action.error == error:
+            # A lost response can be retried without repeating its event.
+            return _serialize_action(action)
+        if action.status not in {"pending", "in_progress"}:
+            return {"error": f"Action request is already {action.status}; its response is final."}
+
         action.status = status
-        if result is not None:
+        if not same_result:
             action.result = result
-        if error is not None:
-            action.error = error
-        action.updated_at = _utcnow()
+            # SQLAlchemy's normal dirty check considers True and 1 equal.
+            flag_modified(action, "result")
+        action.error = error
+        action.updated_at = now
         payload = _serialize_action(action)
 
     await emit_targeted_event(
@@ -429,10 +481,10 @@ async def register_trigger_service(
                 "error": (
                     f"Target agent '{target_agent.strip()}' not found. "
                     f"Available agents: {available if available else '(none)'}. "
-                    f"Use agents(action='find') to discover agents by topic or capability."
+                    "Use agents(action='find') to find a connected agent."
                 ),
                 "available_agents": available,
-                "hint": "Try agents(action='find', query='<what you need>') to search by context.",
+                "hint": "Try agents(action='find') with a query, then pass the agent's name as target_agent.",
             }
 
         workspace_id = None

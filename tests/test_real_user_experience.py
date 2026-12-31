@@ -35,6 +35,37 @@ from conftest import (
 # Helpers
 # ---------------------------------------------------------------------------
 
+@pytest.mark.asyncio
+async def test_parallel_first_posts_share_one_room():
+    app = make_app()
+    agents = await seed_agents(("writer", "Writer", "test"))
+    room = _unique_room()
+    url = agents["writer"]["url"]
+    try:
+        async with app.router.lifespan_context(app):
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://testserver") as client:
+                start = asyncio.Barrier(4)
+
+                async def post(i):
+                    await start.wait()
+                    return await call_tool(client, url, "rooms", {
+                        "action": "post", "room_slug": room, "session_id": f"chat-{i % 2}",
+                        "content": str(i), "expects_reply": False,
+                    })
+
+                posts = await asyncio.gather(*(post(i) for i in range(4)), return_exceptions=True)
+                assert all(isinstance(p, dict) and "id" in p for p in posts), posts
+                history = await call_tool(client, url, "rooms", {
+                    "action": "read", "room_slug": room, "unread_only": False,
+                })
+                assert history["count"] == 4
+                assert {m["id"] for m in history["messages"]} == {p["id"] for p in posts}
+                assert history["room"]["consecutive_agent_turns"] == 4
+    finally:
+        await cleanup_agents(agents)
+
+
+
 def _unique_room() -> str:
     return f"test-room-{uuid.uuid4().hex[:8]}"
 

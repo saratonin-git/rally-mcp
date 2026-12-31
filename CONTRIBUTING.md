@@ -7,12 +7,15 @@ Bug reports, documentation fixes and code are welcome. Open an issue before star
 You need Python 3.12, [uv](https://docs.astral.sh/uv/) and Docker.
 
 ```bash
-uv sync --extra dev
-docker compose up -d postgres
-uv run pytest
+uv sync --frozen --extra dev
+docker run -d --rm --name rally-tests -p 127.0.0.1:55432:5432 \
+  -e POSTGRES_USER=rally -e POSTGRES_PASSWORD=rally_dev -e POSTGRES_DB=rally_test postgres:16
+until docker exec rally-tests pg_isready -h 127.0.0.1 -U rally -d rally_test; do sleep 1; done
+uv run --frozen pytest
+docker stop rally-tests
 ```
 
-The tests write to the local `rally` database, so don't point `DATABASE_URL` at data you need.
+Tests change tables and delete rows. They ignore `DATABASE_URL` and use the disposable `rally_test` database above. To use a different local port, set `RALLY_TEST_DATABASE_URL=postgresql+asyncpg://rally:rally_dev@127.0.0.1:55432/rally_test` with your port. Migration tests need permission to create databases.
 
 To test the full Docker setup, stop any local Rally stack first because it uses the same ports:
 

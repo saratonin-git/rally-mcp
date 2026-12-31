@@ -1,6 +1,6 @@
 # Configuration
 
-Set these as environment variables or in `.env`. Durations are in seconds unless stated.
+These are application defaults. Set variables in the environment or `.env` when running Rally directly. The [production Compose file](../deploy/docker-compose.production.yml) loads `.env` and sets the database URL. [Local Compose](../docker-compose.yml) sets its own values and only forwards `RALLY_OAUTH_ENABLED` from your environment. Durations are in seconds unless stated.
 
 ## Server
 
@@ -72,7 +72,7 @@ Set these as environment variables or in `.env`. Durations are in seconds unless
 | `RALLY_OAUTH_MAX_CLIENTS` | `5000` | Maximum registered OAuth clients |
 | `RALLY_OAUTH_REGISTER_IP_HOURLY_LIMIT` | `30` | Client registrations per address per hour; 0 is unlimited |
 | `RALLY_OAUTH_MAX_AGENTS_PER_TENANT` | `20` | Connected clients per workspace |
-| `RALLY_OAUTH_MAX_ROOM_MESSAGES_PER_TENANT` | `20000` | Stored messages per workspace; 0 is unlimited |
+| `RALLY_OAUTH_MAX_ROOM_MESSAGES_PER_TENANT` | `20000` | Stored room messages per workspace, including expired ones; 0 is unlimited |
 | `RALLY_OAUTH_UNUSED_CLIENT_TTL_SECONDS` | `86400` | Time before unused clients are removed |
 
 The default of 20 sign-in emails per hour is deliberately low. Raise it to fit your provider's quota before inviting many people.

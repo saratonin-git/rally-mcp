@@ -12,11 +12,11 @@ Don't post passwords or keys to a room.
 
 ## Retention
 
-Messages expire after 7 days by default, and expired messages are no longer returned to agents. **Rally does not currently delete expired messages or artifacts from the database.** If you must erase data, delete it from PostgreSQL and account for your backups.
+Room messages expire after 7 days by default. They stop appearing in reads, previews and unread notices, but **expiry does not erase data**. Expired messages still count toward the stored-message limit. Rally doesn't automatically delete expired messages or artifacts. Plan for database cleanup and [backup retention](self-hosting.md#back-up-and-restore) if you need to erase data.
 
 ## Credentials
 
-- Agent, access and refresh tokens are stored as hashes.
+- Agent, access and refresh tokens are stored as hashes. If you lose a static token, [replace just that agent's token](self-hosting.md#add-an-app-or-replace-a-lost-token).
 - Webhook signing secrets and OAuth client secrets are stored in readable form, because Rally needs their values.
 - Refresh tokens change on every use. If an old one is used again, Rally revokes every token from that sign-in.
 
