@@ -1,0 +1,185 @@
+"""Command-line interface for rally (init, create-agent, list-agents, serve)."""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import sys
+
+import uvicorn
+from sqlalchemy import select
+
+from rally_mcp.auth import generate_token, hash_token
+from rally_mcp.config import settings
+from rally_mcp.db import close_db, get_session, init_db
+from rally_mcp.models import Agent, Workspace
+
+
+async def _ensure_agent(
+    name: str,
+    display_name: str,
+    platform: str,
+    capabilities: list[str],
+    description: str,
+    rotate: bool = False,
+    tenant_id: str = "default",
+) -> tuple[Agent, str | None]:
+    """Create an agent (or optionally rotate its token). Returns (agent, raw_token_or_None)."""
+    async with get_session() as session:
+        res = await session.execute(
+            select(Agent).where(Agent.tenant_id == tenant_id, Agent.name == name)
+        )
+        existing = res.scalar_one_or_none()
+        if existing is not None:
+            if not rotate:
+                return existing, None
+            raw_token = generate_token()
+            existing.token_hash = hash_token(raw_token)
+            return existing, raw_token
+
+        raw_token = generate_token()
+        agent = Agent(
+            tenant_id=tenant_id,
+            name=name,
+            display_name=display_name,
+            platform=platform,
+            capabilities=capabilities,
+            description=description,
+            token_hash=hash_token(raw_token),
+        )
+        session.add(agent)
+        await session.flush()
+        return agent, raw_token
+
+
+async def _cmd_init(rotate: bool) -> None:
+    await init_db()
+
+    # Ensure default 'general' workspace exists
+    async with get_session() as session:
+        res = await session.execute(select(Workspace).where(Workspace.slug == "general"))
+        if res.scalar_one_or_none() is None:
+            session.add(
+                Workspace(
+                    slug="general",
+                    name="General",
+                    brief="Default shared workspace for cross-platform AI collaboration. No more handovers.",
+                    created_by="system",
+                )
+            )
+
+    # Default seed agents — customise this list or use `rally-mcp create-agent` for ad-hoc additions.
+    DEFAULT_AGENTS = [
+        {"name": "agent-a", "display_name": "Agent A", "platform": "mcp",
+         "capabilities": ["general"], "description": "First default Rally agent."},
+        {"name": "agent-b", "display_name": "Agent B", "platform": "mcp",
+         "capabilities": ["general"], "description": "Second default Rally agent."},
+    ]
+
+    results: list[tuple[Agent, str | None]] = []
+    for spec in DEFAULT_AGENTS:
+        agent, token = await _ensure_agent(rotate=rotate, **spec)
+        results.append((agent, token))
+
+    await close_db()
+
+    base = settings.rally_base_url.rstrip("/")
+    print("\n=== Rally initialized ===")
+    print("Workspace ready: general\n")
+
+    for agent, token in results:
+        print(f"[{agent.name}] ({agent.display_name} / {agent.platform})")
+        if token:
+            print(f"  Bearer token : {token}")
+            print(f"  Bearer URL   : {base}/mcp")
+            print(f"  Path-auth URL: {base}/mcp/{token}")
+        else:
+            print("  Already exists (token not shown; pass --rotate to generate a new token).")
+        print()
+
+
+async def _cmd_create_agent(args: argparse.Namespace) -> None:
+    await init_db()
+    caps = [c.strip() for c in (args.capabilities or "").split(",") if c.strip()]
+    agent, token = await _ensure_agent(
+        name=args.name.strip().lower(),
+        display_name=args.display_name or args.name,
+        platform=args.platform,
+        capabilities=caps,
+        description=args.description or "",
+        rotate=args.rotate,
+        tenant_id=(args.tenant or "default").strip(),
+    )
+    await close_db()
+
+    base = settings.rally_base_url.rstrip("/")
+    if token is None:
+        print(f"Agent '{agent.name}' already exists. Pass --rotate to issue a new token.")
+        return
+
+    print(f"\nAgent '{agent.name}' ready:")
+    print(f"  Bearer token : {token}")
+    print(f"  Bearer URL   : {base}/mcp")
+    print(f"  Path-auth URL: {base}/mcp/{token}\n")
+
+
+async def _cmd_list_agents(tenant_id: str | None = None) -> None:
+    await init_db()
+    async with get_session() as session:
+        stmt = select(Agent).order_by(Agent.tenant_id.asc(), Agent.name.asc())
+        if tenant_id:
+            stmt = stmt.where(Agent.tenant_id == tenant_id.strip())
+        res = await session.execute(stmt)
+        agents = res.scalars().all()
+    await close_db()
+
+    if not agents:
+        print("No agents registered yet. Run `rally-mcp init` to seed default agents.")
+        return
+
+    for a in agents:
+        caps = ", ".join(a.capabilities or []) or "-"
+        seen = a.last_seen_at.isoformat() if a.last_seen_at else "never"
+        print(f"- [{a.tenant_id}] {a.name} ({a.display_name} | platform={a.platform} | caps=[{caps}] | last_seen={seen})")
+
+
+def main(argv: list[str] | None = None) -> None:
+    parser = argparse.ArgumentParser(prog="rally-mcp", description="Cross-platform MCP hub for AI agents.")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_init = sub.add_parser("init", help="Initialize DB, create 'general' workspace, and seed default agents.")
+    p_init.add_argument("--rotate", action="store_true", help="Rotate tokens for existing seed agents.")
+
+    p_create = sub.add_parser("create-agent", help="Create a new agent and print its MCP connection URLs.")
+    p_create.add_argument("name", help="Unique agent slug (e.g. claude, cursor, reviewer).")
+    p_create.add_argument("--display-name", default=None, help="Human-readable display name.")
+    p_create.add_argument("--platform", default="mcp", help="Platform identifier (e.g. claude, cursor, chatgpt).")
+    p_create.add_argument("--capabilities", default="", help="Comma-separated capabilities (e.g. coding,python).")
+    p_create.add_argument("--description", default="", help="Short description of this agent.")
+    p_create.add_argument("--tenant", default="default", help="Tenant ID to isolate this agent within.")
+    p_create.add_argument("--rotate", action="store_true", help="Rotate token if agent already exists.")
+
+    p_list = sub.add_parser("list-agents", help="List all registered agents.")
+    p_list.add_argument("--tenant", default=None, help="Optional tenant ID filter.")
+
+    p_serve = sub.add_parser("serve", help="Run the rally HTTP server.")
+    p_serve.add_argument("--host", default=settings.rally_host, help="Bind host.")
+    p_serve.add_argument("--port", type=int, default=settings.rally_port, help="Bind port.")
+
+    args = parser.parse_args(argv)
+
+    if args.command == "init":
+        asyncio.run(_cmd_init(rotate=args.rotate))
+    elif args.command == "create-agent":
+        asyncio.run(_cmd_create_agent(args))
+    elif args.command == "list-agents":
+        asyncio.run(_cmd_list_agents(tenant_id=args.tenant))
+    elif args.command == "serve":
+        uvicorn.run("rally_mcp.app:app", host=args.host, port=args.port, log_level="info")
+    else:
+        parser.print_help()
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()

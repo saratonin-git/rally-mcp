@@ -1,0 +1,677 @@
+"""Outbound webhook signing, recipient resolution, and async retry delivery."""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import hmac
+import inspect
+import json
+import logging
+import re
+import secrets
+import time
+import uuid
+from datetime import datetime, timezone
+from typing import Any
+from urllib.parse import urlparse
+
+import httpx
+from sqlalchemy import select, update
+
+from rally_mcp.config import settings
+from rally_mcp.db import get_session
+from rally_mcp.models import Agent, AgentWebhook, Artifact, Handoff, Message, Workspace
+
+logger = logging.getLogger("rally_mcp.webhooks")
+
+DEFAULT_WEBHOOK_EVENTS: list[str] = [
+    "dm.received",
+    "handoff.created",
+    "handoff.updated",
+    "workspace.message",
+    "artifact.uploaded",
+]
+PRD08_WEBHOOK_EVENTS: list[str] = [
+    "room.message",
+    "room.paused_for_human",
+    "trigger.fired",
+    "action.requested",
+    "action.resolved",
+]
+VALID_WEBHOOK_EVENTS: set[str] = set(DEFAULT_WEBHOOK_EVENTS) | set(PRD08_WEBHOOK_EVENTS)
+
+# Retry delays (seconds) after the initial failed attempt.
+# Module-level so tests can override to fast values.
+RETRY_BACKOFF_SECONDS: tuple[float, ...] = (5.0, 30.0, 120.0)
+
+_MENTION_RE = re.compile(r"@([A-Za-z0-9_-]+)")
+
+_http_client: httpx.AsyncClient | None = None
+_http_transport_override: httpx.AsyncBaseTransport | None = None
+_pending_tasks: set[asyncio.Task[Any]] = set()
+
+
+def _utcnow() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def _utc_iso(dt: datetime | None = None) -> str:
+    value = dt or _utcnow()
+    return value.astimezone(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+
+
+def generate_webhook_secret() -> str:
+    return f"whsec_{secrets.token_urlsafe(32)}"
+
+
+def validate_webhook_url(url: str) -> str | None:
+    """Validate that a webhook URL is a valid HTTPS URL (or localhost HTTP when allowed)."""
+    url = (url or "").strip()
+    if not url:
+        return "Webhook URL is required."
+    parsed = urlparse(url)
+    scheme = (parsed.scheme or "").lower()
+    host = (parsed.hostname or "").lower()
+    if not host:
+        return "Webhook URL must include a valid hostname."
+    if scheme == "https":
+        return None
+    if scheme == "http" and settings.rally_allow_insecure_webhooks and host in {"127.0.0.1", "localhost"}:
+        return None
+    return "Webhook URL must use https://."
+
+
+def sign_payload(secret: str, raw_body: str, timestamp: int | None = None) -> tuple[int, str]:
+    """Compute Stripe-style HMAC-SHA256 signature header: `t=<unix_seconds>,v1=<hex_hmac>`."""
+    ts = int(time.time()) if timestamp is None else int(timestamp)
+    signed_content = f"{ts}.{raw_body}".encode("utf-8")
+    digest = hmac.new(secret.encode("utf-8"), signed_content, hashlib.sha256).hexdigest()
+    return ts, f"t={ts},v1={digest}"
+
+
+def extract_mentions(text: str | None) -> set[str]:
+    if not text:
+        return set()
+    return {m.group(1).lower() for m in _MENTION_RE.finditer(text)}
+
+
+def truncate_preview(text: str | None, max_chars: int = 500) -> str:
+    if not text:
+        return ""
+    if len(text) <= max_chars:
+        return text
+    return text[: max_chars - 1] + "…"
+
+
+def build_payload(
+    *,
+    event_id: str,
+    event: str,
+    sender: dict[str, Any],
+    recipient: dict[str, Any],
+    workspace: dict[str, Any] | None,
+    data: dict[str, Any],
+    timestamp: str | None = None,
+) -> dict[str, Any]:
+    return {
+        "event_id": event_id,
+        "event": event,
+        "timestamp": timestamp or _utc_iso(),
+        "sender": {
+            "agent_id": str(sender["agent_id"]),
+            "name": sender["name"],
+            "display_name": sender.get("display_name", sender["name"]),
+        },
+        "recipient": {
+            "agent_id": str(recipient["agent_id"]),
+            "name": recipient["name"],
+        },
+        "workspace": (
+            {"id": str(workspace["id"]), "slug": workspace["slug"]}
+            if workspace is not None
+            else None
+        ),
+        "data": {
+            "id": str(data["id"]) if data.get("id") is not None else None,
+            "title": data.get("title"),
+            "preview": truncate_preview(data.get("preview"), 500),
+            "artifact_name": data.get("artifact_name"),
+        },
+    }
+
+
+def set_http_transport(transport: httpx.AsyncBaseTransport | None) -> None:
+    """Inject a custom httpx transport (used in tests) and reset the cached client."""
+    global _http_transport_override, _http_client
+    _http_transport_override = transport
+    _http_client = None
+
+
+def _get_http_client() -> httpx.AsyncClient:
+    global _http_client
+    if _http_client is None or _http_client.is_closed:
+        kwargs: dict[str, Any] = {
+            "timeout": httpx.Timeout(settings.rally_webhook_timeout),
+            "follow_redirects": False,
+        }
+        if _http_transport_override is not None:
+            kwargs["transport"] = _http_transport_override
+        _http_client = httpx.AsyncClient(**kwargs)
+    return _http_client
+
+
+async def drain_webhooks(timeout: float = 5.0) -> None:
+    """Await all currently scheduled background webhook tasks (including tasks spawned by them)."""
+    deadline = time.monotonic() + timeout
+    while _pending_tasks:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise asyncio.TimeoutError("Timed out waiting for background webhook tasks to finish.")
+        tasks = list(_pending_tasks)
+        await asyncio.wait_for(asyncio.gather(*tasks, return_exceptions=True), timeout=remaining)
+
+
+async def close_webhook_client() -> None:
+    """Cancel pending webhook tasks and close the shared HTTP client on app shutdown."""
+    global _http_client
+    for task in list(_pending_tasks):
+        if not task.done():
+            task.cancel()
+    if _pending_tasks:
+        await asyncio.gather(*list(_pending_tasks), return_exceptions=True)
+    _pending_tasks.clear()
+    if _http_client is not None and not _http_client.is_closed:
+        await _http_client.aclose()
+    _http_client = None
+
+
+def _track_task(coro: Any) -> asyncio.Task[Any]:
+    task = asyncio.create_task(coro)
+    _pending_tasks.add(task)
+    task.add_done_callback(_pending_tasks.discard)
+    return task
+
+
+async def _record_delivery_result(
+    *,
+    webhook_id: uuid.UUID,
+    event_id: str,
+    status_code: int | None,
+    error: str | None,
+    succeeded: bool,
+) -> None:
+    now = _utcnow()
+    try:
+        async with get_session() as session:
+            if succeeded:
+                stmt = (
+                    update(AgentWebhook)
+                    .where(AgentWebhook.id == webhook_id)
+                    .values(
+                        last_status_code=status_code,
+                        last_delivery_at=now,
+                        last_error=None,
+                        last_event_id=event_id,
+                        failure_count=0,
+                        updated_at=now,
+                    )
+                )
+            else:
+                stmt = (
+                    update(AgentWebhook)
+                    .where(AgentWebhook.id == webhook_id)
+                    .values(
+                        last_status_code=status_code,
+                        last_delivery_at=now,
+                        last_error=error,
+                        last_event_id=event_id,
+                        failure_count=AgentWebhook.failure_count + 1,
+                        updated_at=now,
+                    )
+                )
+            await session.execute(stmt)
+    except Exception:
+        logger.exception("Failed to persist webhook delivery telemetry for webhook %s", webhook_id)
+
+
+def _should_retry(status_code: int | None) -> bool:
+    if status_code is None:
+        return True
+    return status_code == 429 or status_code >= 500
+
+
+async def _send_once(
+    *,
+    url: str,
+    secret: str,
+    auth_header_name: str | None,
+    auth_header_value: str | None,
+    event: str,
+    event_id: str,
+    raw_body: str,
+) -> tuple[bool, int | None, str | None]:
+    _, signature = sign_payload(secret, raw_body)
+    headers = {
+        "Content-Type": "application/json",
+        "User-Agent": "rally-webhooks/0.2",
+        "X-Hub-Signature": signature,
+        "X-Hub-Event": event,
+        "X-Hub-Event-Id": event_id,
+    }
+    if auth_header_name and auth_header_value:
+        headers[auth_header_name] = auth_header_value
+
+    client = _get_http_client()
+    try:
+        resp = await client.post(url, content=raw_body.encode("utf-8"), headers=headers)
+        if 200 <= resp.status_code < 300:
+            return True, resp.status_code, None
+        snippet = (resp.text or "").strip()[:300]
+        err = f"HTTP {resp.status_code}" + (f": {snippet}" if snippet else "")
+        return False, resp.status_code, err
+    except httpx.TimeoutException as exc:
+        return False, None, f"Timeout: {exc}"
+    except httpx.HTTPError as exc:
+        return False, None, f"HTTP error: {exc}"
+    except Exception as exc:
+        return False, None, f"Unexpected error: {exc}"
+
+
+async def _deliver_with_retries(
+    *,
+    webhook_id: uuid.UUID,
+    url: str,
+    secret: str,
+    auth_header_name: str | None,
+    auth_header_value: str | None,
+    event: str,
+    payload: dict[str, Any],
+) -> None:
+    event_id = payload["event_id"]
+    raw_body = json.dumps(payload, separators=(",", ":"), ensure_ascii=False)
+    delays = (0.0, *RETRY_BACKOFF_SECONDS)
+
+    last_status: int | None = None
+    last_error: str | None = None
+
+    for attempt_idx, delay in enumerate(delays):
+        if delay > 0:
+            await asyncio.sleep(delay)
+
+        ok, status_code, error = await _send_once(
+            url=url,
+            secret=secret,
+            auth_header_name=auth_header_name,
+            auth_header_value=auth_header_value,
+            event=event,
+            event_id=event_id,
+            raw_body=raw_body,
+        )
+        last_status = status_code
+        last_error = error
+
+        if ok:
+            await _record_delivery_result(
+                webhook_id=webhook_id,
+                event_id=event_id,
+                status_code=status_code,
+                error=None,
+                succeeded=True,
+            )
+            return
+
+        if not _should_retry(status_code):
+            break
+
+        if attempt_idx < len(delays) - 1:
+            logger.warning(
+                "Webhook %s delivery failed (attempt %d/%d, status=%s): %s",
+                webhook_id,
+                attempt_idx + 1,
+                len(delays),
+                status_code,
+                error,
+            )
+
+    await _record_delivery_result(
+        webhook_id=webhook_id,
+        event_id=event_id,
+        status_code=last_status,
+        error=last_error,
+        succeeded=False,
+    )
+
+
+async def _resolve_workspace_participants(session: Any, workspace_id: uuid.UUID) -> set[str]:
+    participants: set[str] = set()
+
+    ws = (await session.execute(select(Workspace).where(Workspace.id == workspace_id))).scalar_one_or_none()
+    if ws and ws.created_by:
+        participants.add(ws.created_by)
+
+    msg_senders = (
+        await session.execute(
+            select(Message.from_agent).where(Message.workspace_id == workspace_id).distinct()
+        )
+    ).scalars().all()
+    participants.update(n for n in msg_senders if n)
+
+    handoff_rows = (
+        await session.execute(
+            select(Handoff.from_agent, Handoff.to_agent).where(Handoff.workspace_id == workspace_id)
+        )
+    ).all()
+    for from_a, to_a in handoff_rows:
+        if from_a:
+            participants.add(from_a)
+        if to_a:
+            participants.add(to_a)
+
+    art_creators = (
+        await session.execute(
+            select(Artifact.created_by).where(Artifact.workspace_id == workspace_id).distinct()
+        )
+    ).scalars().all()
+    participants.update(n for n in art_creators if n)
+
+    return participants
+
+
+async def _resolve_and_dispatch(
+    *,
+    event: str,
+    sender: dict[str, Any],
+    workspace: dict[str, Any] | None,
+    data: dict[str, Any],
+    target_agents: set[str] | None = None,
+    required_capability: str | None = None,
+    mention_text: str | None = None,
+    tenant_id: str = "default",
+) -> None:
+    try:
+        sender_name = sender["name"]
+        candidate_names: set[str] = set(target_agents or set())
+        candidate_names.update(extract_mentions(mention_text))
+
+        async with get_session() as session:
+            if event in {"workspace.message", "artifact.uploaded"} and workspace is not None:
+                ws_uuid = uuid.UUID(str(workspace["id"]))
+                candidate_names.update(await _resolve_workspace_participants(session, ws_uuid))
+
+            if event == "handoff.created" and not target_agents and required_capability:
+                all_agents = (
+                    await session.execute(select(Agent).where(Agent.tenant_id == tenant_id))
+                ).scalars().all()
+                for ag in all_agents:
+                    if required_capability in (ag.capabilities or []):
+                        candidate_names.add(ag.name)
+
+            # Strict echo-loop prevention: never fire a webhook back to the sender.
+            candidate_names.discard(sender_name)
+            if not candidate_names:
+                return
+
+            rows = (
+                await session.execute(
+                    select(Agent, AgentWebhook)
+                    .join(AgentWebhook, AgentWebhook.agent_id == Agent.id)
+                    .where(
+                        Agent.tenant_id == tenant_id,
+                        Agent.name.in_(candidate_names),
+                        AgentWebhook.enabled.is_(True),
+                    )
+                )
+            ).all()
+
+            deliveries: list[tuple[Agent, AgentWebhook]] = []
+            for agent_row, webhook_row in rows:
+                if agent_row.name == sender_name:
+                    continue
+                subscribed = webhook_row.events or []
+                if event in subscribed:
+                    deliveries.append((agent_row, webhook_row))
+
+        for agent_row, webhook_row in deliveries:
+            payload = build_payload(
+                event_id=str(uuid.uuid4()),
+                event=event,
+                sender=sender,
+                recipient={"agent_id": str(agent_row.id), "name": agent_row.name},
+                workspace=workspace,
+                data=data,
+            )
+            _track_task(
+                _deliver_with_retries(
+                    webhook_id=webhook_row.id,
+                    url=webhook_row.url,
+                    secret=webhook_row.secret,
+                    auth_header_name=webhook_row.auth_header_name,
+                    auth_header_value=webhook_row.auth_header_value,
+                    event=event,
+                    payload=payload,
+                )
+            )
+    except Exception:
+        logger.exception("Error resolving/dispatching webhook event %s", event)
+
+
+async def _deliver_targeted_direct(
+    *,
+    event_type: str,
+    target_agent: str,
+    payload: dict[str, Any],
+    webhook_url: str | None = None,
+    sender_name: str | None = None,
+    tenant_id: str = "default",
+) -> None:
+    """Deliver a PRD 08 targeted event to a specific agent (via room webhook_url or AgentWebhook)."""
+    try:
+        if sender_name and target_agent == sender_name:
+            return
+
+        async with get_session() as session:
+            agent_row = (
+                await session.execute(
+                    select(Agent).where(
+                        Agent.tenant_id == tenant_id,
+                        Agent.name == target_agent,
+                    )
+                )
+            ).scalar_one_or_none()
+            webhook_row = None
+            if agent_row is not None:
+                webhook_row = (
+                    await session.execute(
+                        select(AgentWebhook).where(
+                            AgentWebhook.agent_id == agent_row.id,
+                            AgentWebhook.enabled.is_(True),
+                        )
+                    )
+                ).scalar_one_or_none()
+
+        target_url = webhook_url or (webhook_row.url if webhook_row is not None else None)
+        if not target_url:
+            return
+
+        event_id = str(uuid.uuid4())
+        envelope = {
+            "event_id": event_id,
+            "event": event_type,
+            "timestamp": _utc_iso(),
+            "recipient": {"name": target_agent},
+            "data": payload,
+        }
+
+        if webhook_row is not None and (webhook_url is None or webhook_url == webhook_row.url):
+            _track_task(
+                _deliver_with_retries(
+                    webhook_id=webhook_row.id,
+                    url=webhook_row.url,
+                    secret=webhook_row.secret,
+                    auth_header_name=webhook_row.auth_header_name,
+                    auth_header_value=webhook_row.auth_header_value,
+                    event=event_type,
+                    payload=envelope,
+                )
+            )
+            return
+
+        raw_body = json.dumps(envelope, separators=(",", ":"), ensure_ascii=False)
+        await _send_once(
+            url=target_url,
+            secret=generate_webhook_secret(),
+            auth_header_name=None,
+            auth_header_value=None,
+            event=event_type,
+            event_id=event_id,
+            raw_body=raw_body,
+        )
+    except Exception:
+        logger.exception("Error delivering targeted webhook event %s to %s", event_type, target_agent)
+
+
+def dispatch_event(
+    event_type: str | None = None,
+    target_agent: str | None = None,
+    payload: dict[str, Any] | None = None,
+    *,
+    event: str | None = None,
+    sender: dict[str, Any] | None = None,
+    workspace: dict[str, Any] | None = None,
+    data: dict[str, Any] | None = None,
+    target_agents: set[str] | None = None,
+    required_capability: str | None = None,
+    mention_text: str | None = None,
+    webhook_url: str | None = None,
+    sender_name: str | None = None,
+    tenant_id: str = "default",
+) -> None:
+    """Schedule non-blocking webhook resolution and delivery on the running event loop.
+
+    Supports both:
+    - v1 keyword-based dispatch (`event=..., sender=..., workspace=..., data=...`)
+    - PRD 08 targeted dispatch (`dispatch_event(event_type, target_agent, payload, ...)`)
+    """
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return
+
+    if event_type is not None and target_agent is not None:
+        if sender_name and target_agent == sender_name:
+            return
+        _track_task(
+            _deliver_targeted_direct(
+                event_type=event_type,
+                target_agent=target_agent,
+                payload=payload or {},
+                webhook_url=webhook_url,
+                sender_name=sender_name,
+                tenant_id=tenant_id,
+            )
+        )
+        return
+
+    if event is not None and sender is not None and data is not None:
+        _track_task(
+            _resolve_and_dispatch(
+                event=event,
+                sender=sender,
+                workspace=workspace,
+                data=data,
+                target_agents=target_agents,
+                required_capability=required_capability,
+                mention_text=mention_text,
+                tenant_id=tenant_id,
+            )
+        )
+
+
+async def emit_targeted_event(
+    event_type: str,
+    target_agent: str,
+    payload: dict[str, Any],
+    *,
+    webhook_url: str | None = None,
+    sender_name: str | None = None,
+    tenant_id: str = "default",
+) -> None:
+    """Invoke `dispatch_event` for PRD 08 targeted notifications (supports sync or async test hooks)."""
+    if sender_name and target_agent == sender_name:
+        return
+    result = dispatch_event(
+        event_type,
+        target_agent,
+        payload,
+        webhook_url=webhook_url,
+        sender_name=sender_name,
+        tenant_id=tenant_id,
+    )
+    if inspect.isawaitable(result):
+        await result
+
+
+async def deliver_test_webhook(agent: Agent) -> dict[str, Any]:
+    """Synchronously deliver a `webhook.test` event to the caller's configured webhook."""
+    async with get_session() as session:
+        webhook = (
+            await session.execute(select(AgentWebhook).where(AgentWebhook.agent_id == agent.id))
+        ).scalar_one_or_none()
+        if webhook is None:
+            return {"error": "No webhook configured. Call `register_webhook` first."}
+        webhook_id = webhook.id
+        url = webhook.url
+        secret = webhook.secret
+        auth_header_name = webhook.auth_header_name
+        auth_header_value = webhook.auth_header_value
+
+    event_id = str(uuid.uuid4())
+    payload = build_payload(
+        event_id=event_id,
+        event="webhook.test",
+        sender={
+            "agent_id": str(agent.id),
+            "name": agent.name,
+            "display_name": agent.display_name,
+        },
+        recipient={"agent_id": str(agent.id), "name": agent.name},
+        workspace=None,
+        data={
+            "id": event_id,
+            "title": "Webhook test event",
+            "preview": f"Test ping from rally_mcp for agent '{agent.name}'.",
+            "artifact_name": None,
+        },
+    )
+    raw_body = json.dumps(payload, separators=(",", ":"), ensure_ascii=False)
+
+    start = time.monotonic()
+    ok, status_code, error = await _send_once(
+        url=url,
+        secret=secret,
+        auth_header_name=auth_header_name,
+        auth_header_value=auth_header_value,
+        event="webhook.test",
+        event_id=event_id,
+        raw_body=raw_body,
+    )
+    duration_ms = round((time.monotonic() - start) * 1000, 1)
+
+    await _record_delivery_result(
+        webhook_id=webhook_id,
+        event_id=event_id,
+        status_code=status_code,
+        error=error,
+        succeeded=ok,
+    )
+
+    return {
+        "delivered": ok,
+        "event": "webhook.test",
+        "event_id": event_id,
+        "url": url,
+        "status_code": status_code,
+        "duration_ms": duration_ms,
+        "error": error,
+    }

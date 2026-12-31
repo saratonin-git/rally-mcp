@@ -1,0 +1,429 @@
+"""Tests for the streamlined OAuth MCP experience, honest annotations, email_off, and RFC 8252 loopback ports."""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import re
+import secrets
+import uuid
+from datetime import datetime, timedelta, timezone
+from urllib.parse import parse_qs, urlparse
+
+import httpx
+import pytest
+from sqlalchemy import delete, func, select
+
+from conftest import MCP_HEADERS, call_tool_bearer, rpc
+from rally_mcp.app import create_app
+from rally_mcp.auth import generate_token, hash_token
+from rally_mcp.config import settings
+from rally_mcp.db import close_db, get_session, init_db
+from rally_mcp.mailer import MemoryMailer, set_mailer
+from rally_mcp.models import ActionRequest, Agent, RallyRoom, RoomMember
+from rally_mcp.oauth import _loopback_redirect_matches
+
+
+def _pkce_pair() -> tuple[str, str]:
+    verifier = secrets.token_urlsafe(48)
+    digest = hashlib.sha256(verifier.encode("ascii")).digest()
+    challenge = base64.urlsafe_b64encode(digest).rstrip(b"=").decode("ascii")
+    return verifier, challenge
+
+
+def _extract_input(html_body: str, name: str) -> str:
+    match = re.search(rf'name="{re.escape(name)}"[^>]*value="([^"]+)"', html_body)
+    assert match is not None, f"Missing input {name!r} in HTML"
+    return match.group(1)
+
+
+def _extract_otp(email_text: str) -> str:
+    match = re.search(r"\b(\d{6})\b", email_text)
+    assert match is not None, f"Missing 6-digit OTP in email: {email_text!r}"
+    return match.group(1)
+
+
+@pytest.fixture(autouse=True)
+async def _reset_db_pool():
+    yield
+    await close_db()
+
+
+@pytest.fixture
+def oauth_env(monkeypatch: pytest.MonkeyPatch) -> MemoryMailer:
+    mailer = MemoryMailer()
+    set_mailer(mailer)
+    monkeypatch.setattr(settings, "rally_oauth_enabled", True)
+    monkeypatch.setattr(settings, "rally_base_url", "https://rallymcp.com")
+    monkeypatch.setattr(settings, "rally_oauth_issuer_url", None)
+    monkeypatch.setattr(settings, "rally_oauth_allowed_emails", "")
+    monkeypatch.setattr(settings, "rally_oauth_otp_email_rate_limit", 10)
+    monkeypatch.setattr(settings, "rally_oauth_otp_ip_rate_limit", 50)
+    return mailer
+
+
+async def _register_client(
+    client: httpx.AsyncClient,
+    *,
+    client_name: str,
+    redirect_uri: str = "https://claude.ai/api/mcp/auth_callback",
+) -> dict:
+    resp = await client.post(
+        "/register",
+        json={
+            "client_name": client_name,
+            "redirect_uris": [redirect_uri],
+            "grant_types": ["authorization_code", "refresh_token"],
+            "response_types": ["code"],
+            "token_endpoint_auth_method": "none",
+        },
+    )
+    assert resp.status_code == 201, resp.text
+    return resp.json()
+
+
+async def _complete_login(
+    client: httpx.AsyncClient,
+    mailer: MemoryMailer,
+    *,
+    client_id: str,
+    email: str,
+    redirect_uri: str = "https://claude.ai/api/mcp/auth_callback",
+    client_ip: str = "198.51.100.20",
+) -> tuple[dict, str, str]:
+    verifier, challenge = _pkce_pair()
+    auth_resp = await client.get(
+        "/authorize",
+        params={
+            "response_type": "code",
+            "client_id": client_id,
+            "redirect_uri": redirect_uri,
+            "code_challenge": challenge,
+            "code_challenge_method": "S256",
+            "state": "st-1",
+            "scope": "rally",
+            "resource": "https://rallymcp.com/mcp",
+        },
+        follow_redirects=False,
+    )
+    assert auth_resp.status_code == 302, auth_resp.text
+    login_page = await client.get(auth_resp.headers["location"])
+    assert login_page.status_code == 200
+    tx = _extract_input(login_page.text, "tx")
+    csrf = _extract_input(login_page.text, "csrf")
+
+    start_resp = await client.post(
+        "/oauth/login/start",
+        data={"tx": tx, "csrf": csrf, "email": email},
+        headers={"CF-Connecting-IP": client_ip},
+    )
+    assert start_resp.status_code == 200, start_resp.text
+    challenge_id = _extract_input(start_resp.text, "challenge_id")
+    otp = _extract_otp(mailer.sent[-1].text)
+
+    verify_resp = await client.post(
+        "/oauth/login/verify",
+        data={"tx": tx, "challenge_id": challenge_id, "csrf": csrf, "code": otp},
+        follow_redirects=False,
+    )
+    assert verify_resp.status_code == 302, verify_resp.text
+    cb = urlparse(verify_resp.headers["location"])
+    code = parse_qs(cb.query)["code"][0]
+
+    tok_resp = await client.post(
+        "/token",
+        data={
+            "grant_type": "authorization_code",
+            "code": code,
+            "client_id": client_id,
+            "redirect_uri": redirect_uri,
+            "code_verifier": verifier,
+            "resource": "https://rallymcp.com/mcp",
+        },
+    )
+    assert tok_resp.status_code == 200, tok_resp.text
+    return tok_resp.json(), login_page.text, start_resp.text
+
+
+@pytest.mark.asyncio
+async def test_oauth_tool_surface_annotations_and_legacy_preserved(oauth_env: MemoryMailer) -> None:
+    suffix = uuid.uuid4().hex[:6]
+    app = create_app()
+    async with app.router.lifespan_context(app):
+        # Create a legacy static-token agent
+        legacy_token = generate_token()
+        legacy_name = f"legacy_smooth_{suffix}"
+        async with get_session() as session:
+            session.add(
+                Agent(
+                    tenant_id="default",
+                    name=legacy_name,
+                    display_name="Legacy Grok",
+                    platform="grok",
+                    token_hash=hash_token(legacy_token),
+                )
+            )
+        try:
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app), base_url="https://rallymcp.com"
+            ) as client:
+                reg = await _register_client(client, client_name="Claude")
+                tokens, login_html, otp_html = await _complete_login(
+                    client,
+                    oauth_env,
+                    client_id=reg["client_id"],
+                    email=f"smooth-{suffix}@example.com",
+                )
+                access = tokens["access_token"]
+
+                # 1. Cloudflare email_off wrapper prevents [email protected] mangling
+                assert "<!--email_off-->" in login_html and "<!--/email_off-->" in login_html
+                assert "<!--email_off-->" in otp_html and "<!--/email_off-->" in otp_html
+                assert f"smooth-{suffix}@example.com" in otp_html
+
+                # 2. Initialize instructions have no mandatory setup/lobby calls
+                init_res = await rpc(
+                    client,
+                    "/mcp",
+                    "initialize",
+                    {
+                        "protocolVersion": "2025-03-26",
+                        "capabilities": {},
+                        "clientInfo": {"name": "claude-web", "version": "1.0"},
+                    },
+                    headers={"Authorization": f"Bearer {access}"},
+                )
+                instructions = (init_res.get("instructions") or "").lower()
+                assert "register_session" not in instructions
+                assert "on connect" not in instructions
+                assert "lobby" not in instructions
+
+                # 3. OAuth tools/list returns single-purpose tools with honest annotations
+                oauth_tools_res = await rpc(
+                    client,
+                    "/mcp",
+                    "tools/list",
+                    headers={"Authorization": f"Bearer {access}"},
+                )
+                tools_by_name = {t["name"]: t for t in oauth_tools_res["tools"]}
+
+                expected_readonly = {
+                    "whoami",
+                    "list_rooms",
+                    "read_room",
+                    "list_agents",
+                    "get_artifact",
+                    "list_pending_requests",
+                    "wait_for_reply",
+                }
+                expected_write = {
+                    "post_message",
+                    "upload_artifact",
+                    "request_action",
+                    "respond_to_request",
+                    "leave_room",
+                    "resume_room",
+                }
+                assert set(tools_by_name.keys()) == expected_readonly | expected_write
+
+                for name in expected_readonly:
+                    ann = tools_by_name[name]["annotations"]
+                    assert ann["readOnlyHint"] is True, f"{name} must be readOnlyHint=True"
+                    assert ann["destructiveHint"] is False, f"{name} must be destructiveHint=False"
+                    assert ann["idempotentHint"] is True, f"{name} must be idempotentHint=True"
+                    assert ann["openWorldHint"] is False, f"{name} must be openWorldHint=False"
+
+                for name in expected_write:
+                    ann = tools_by_name[name]["annotations"]
+                    assert ann["readOnlyHint"] is False, f"{name} MUST NOT be readOnlyHint=True"
+                    assert ann["destructiveHint"] is False, f"{name} should be destructiveHint=False"
+                    assert ann["openWorldHint"] is False, f"{name} should be openWorldHint=False"
+
+                # 4. Legacy static-token users still get the unchanged 4-tool surface
+                legacy_tools_res = await rpc(
+                    client,
+                    "/mcp",
+                    "tools/list",
+                    headers={"Authorization": f"Bearer {legacy_token}"},
+                )
+                legacy_names = {t["name"] for t in legacy_tools_res["tools"]}
+                assert legacy_names == {"agents", "rooms", "triggers", "artifacts"}
+
+                # Also works via /mcp/<token> URL path auth
+                legacy_path_res = await rpc(client, f"/mcp/{legacy_token}", "tools/list")
+                assert {t["name"] for t in legacy_path_res["tools"]} == {
+                    "agents",
+                    "rooms",
+                    "triggers",
+                    "artifacts",
+                }
+        finally:
+            async with get_session() as session:
+                await session.execute(delete(Agent).where(Agent.name == legacy_name))
+
+
+@pytest.mark.asyncio
+async def test_one_call_post_pure_read_whoami_and_folded_context(oauth_env: MemoryMailer) -> None:
+    suffix = uuid.uuid4().hex[:6]
+    email = f"ux-{suffix}@example.com"
+    app = create_app()
+    async with app.router.lifespan_context(app):
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="https://rallymcp.com"
+        ) as client:
+            c_claude = await _register_client(client, client_name="Claude")
+            c_cursor = await _register_client(client, client_name="Cursor")
+
+            t_claude, _, _ = await _complete_login(
+                client, oauth_env, client_id=c_claude["client_id"], email=email, client_ip="198.51.100.31"
+            )
+            t_cursor, _, _ = await _complete_login(
+                client, oauth_env, client_id=c_cursor["client_id"], email=email, client_ip="198.51.100.32"
+            )
+            tok_claude = t_claude["access_token"]
+            tok_cursor = t_cursor["access_token"]
+
+            # whoami includes user email and client name
+            who = await call_tool_bearer(client, tok_claude, "whoami", {})
+            assert who["user_email"] == email
+            assert who["client_name"] == "Claude"
+            assert who["tenant_id"].startswith("usr_")
+            assert who["connected_agents_count"] == 2
+
+            # Reading a nonexistent room is pure read (does not create a room)
+            missing = await call_tool_bearer(client, tok_claude, "read_room", {"room_slug": f"nope-{suffix}"})
+            assert missing["room"] is None
+            assert missing["count"] == 0
+
+            # 1-call post: creates & joins room automatically
+            room = f"smooth-{suffix}"
+            posted = await call_tool_bearer(
+                client, tok_claude, "post_message", {"room_slug": room, "content": "Hello from tab 1"}
+            )
+            assert posted["room_slug"] == room
+            assert posted["content"] == "Hello from tab 1"
+
+            # Second chat using the EXACT SAME OAuth token sees tab 1's message in 1 read_room call
+            read_same = await call_tool_bearer(client, tok_claude, "read_room", {"room_slug": room})
+            assert read_same["count"] == 1
+            assert read_same["messages"][0]["content"] == "Hello from tab 1"
+
+            # Cursor reads room: pure read must NOT insert a RoomMember for cursor
+            async with get_session() as session:
+                room_row = (
+                    await session.execute(select(RallyRoom).where(RallyRoom.slug == room))
+                ).scalar_one()
+                members_before = (
+                    await session.execute(
+                        select(func.count(RoomMember.id)).where(RoomMember.room_id == room_row.id)
+                    )
+                ).scalar_one()
+
+            cursor_read = await call_tool_bearer(client, tok_cursor, "read_room", {"room_slug": room})
+            assert cursor_read["count"] == 1
+
+            async with get_session() as session:
+                members_after = (
+                    await session.execute(
+                        select(func.count(RoomMember.id)).where(RoomMember.room_id == room_row.id)
+                    )
+                ).scalar_one()
+            assert members_after == members_before, "read_room must not mutate RoomMember rows"
+
+            # Cursor posts a reply and sends an action request to Claude -> folded into Claude's _context
+            await call_tool_bearer(
+                client, tok_cursor, "post_message", {"room_slug": room, "content": "Reply from Cursor"}
+            )
+            await call_tool_bearer(
+                client,
+                tok_cursor,
+                "request_action",
+                {
+                    "to_agent": who["agent_name"],
+                    "action_type": "read",
+                    "resource": "repo:status",
+                    "instruction": "Check CI",
+                },
+            )
+
+            rooms_list = await call_tool_bearer(client, tok_claude, "list_rooms", {})
+            assert rooms_list["count"] >= 1
+            assert rooms_list["rooms"][0]["slug"] == room
+            assert "_context" in rooms_list
+            assert any(u["room_slug"] == room for u in rooms_list["_context"]["unread_rooms"])
+            assert rooms_list["_context"]["pending_requests_count"] == 1
+
+            # Expired pending request check is pure read-only (does not mutate DB status/warning)
+            async with get_session() as session:
+                ar = (
+                    await session.execute(
+                        select(ActionRequest).where(ActionRequest.to_agent == who["agent_name"])
+                    )
+                ).scalar_one()
+                ar.expires_at = datetime.now(timezone.utc) - timedelta(seconds=60)
+                ar.resume_warning = None
+
+            pending = await call_tool_bearer(client, tok_claude, "list_pending_requests", {})
+            assert pending["count"] == 1
+            assert pending["requests"][0]["resume_warning"]
+
+            async with get_session() as session:
+                ar_after = (
+                    await session.execute(
+                        select(ActionRequest).where(ActionRequest.to_agent == who["agent_name"])
+                    )
+                ).scalar_one()
+                assert ar_after.resume_warning is None
+                assert ar_after.status == "pending"
+
+
+@pytest.mark.asyncio
+async def test_rfc8252_loopback_redirect_any_port(oauth_env: MemoryMailer) -> None:
+    # Unit checks for loopback port matching
+    assert _loopback_redirect_matches("http://127.0.0.1:54321/callback", "http://127.0.0.1:8080/callback")
+    assert _loopback_redirect_matches("http://localhost:49152/cb", "http://localhost/cb")
+    assert _loopback_redirect_matches("http://[::1]:55555/cb", "http://[::1]:8000/cb")
+    assert not _loopback_redirect_matches("http://127.0.0.1:54321/other", "http://127.0.0.1:8080/callback")
+    assert not _loopback_redirect_matches("http://localhost:54321/callback", "http://127.0.0.1:8080/callback")
+    assert not _loopback_redirect_matches(
+        "https://client.example.com:8443/callback", "https://client.example.com/callback"
+    )
+
+    # Full end-to-end OAuth flow registering port 8080 and authorizing/exchanging on ephemeral port 54321
+    suffix = uuid.uuid4().hex[:6]
+    app = create_app()
+    async with app.router.lifespan_context(app):
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="https://rallymcp.com"
+        ) as client:
+            reg = await _register_client(
+                client,
+                client_name="CLI MCP Client",
+                redirect_uri="http://127.0.0.1:8080/callback",
+            )
+            tokens, _, _ = await _complete_login(
+                client,
+                oauth_env,
+                client_id=reg["client_id"],
+                email=f"loopback-{suffix}@example.com",
+                redirect_uri="http://127.0.0.1:54321/callback",
+                client_ip="198.51.100.40",
+            )
+            assert tokens["access_token"]
+
+            # Mismatched path on loopback must still fail
+            _, challenge = _pkce_pair()
+            bad = await client.get(
+                "/authorize",
+                params={
+                    "response_type": "code",
+                    "client_id": reg["client_id"],
+                    "redirect_uri": "http://127.0.0.1:54321/wrong-path",
+                    "code_challenge": challenge,
+                    "code_challenge_method": "S256",
+                    "state": "bad",
+                    "scope": "rally",
+                },
+                follow_redirects=False,
+            )
+            assert bad.status_code == 400
