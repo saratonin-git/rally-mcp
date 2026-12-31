@@ -33,16 +33,14 @@ def _iso(dt: datetime | None) -> str | None:
     return dt.isoformat() if dt is not None else None
 
 
-def _parse_iso(ts: str | None) -> datetime | None:
-    if not ts:
-        return None
-    raw = ts.strip()
-    if raw.endswith("Z"):
-        raw = raw[:-1] + "+00:00"
-    dt = datetime.fromisoformat(raw)
-    if dt.tzinfo is None:
-        dt = dt.replace(tzinfo=timezone.utc)
-    return dt
+def parse_timestamp(value: str, field: str) -> datetime:
+    try:
+        dt = datetime.fromisoformat(value.strip())
+    except ValueError:
+        raise ToolError(
+            f"{field} must be an ISO 8601 timestamp, e.g. 2026-01-01T12:00:00Z."
+        ) from None
+    return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
 
 
 def _serialize_action(
@@ -150,6 +148,7 @@ async def request_action_service(
     loop_depth: int = 0,
     max_loop_depth: int | None = None,
     workspace_slug: str | None = None,
+    lookup_tool: str = "agents(action='find')",
 ) -> dict[str, Any]:
     effective_max_depth = (
         max_loop_depth if max_loop_depth is not None else settings.rally_action_max_loop_depth
@@ -172,7 +171,7 @@ async def request_action_service(
             )
         }
     if not to_agent or not to_agent.strip():
-        return {"error": "to_agent is required. Use agents(action='find') to discover available agents."}
+        return {"error": f"to_agent is required. Use {lookup_tool} to discover available agents."}
 
     effective_ttl = (
         ttl_seconds
@@ -204,10 +203,10 @@ async def request_action_service(
                 "error": (
                     f"Agent '{to_agent.strip()}' not found. "
                     f"Available agents: {available if available else '(none)'}. "
-                    f"Use agents(action='find') to discover agents by topic or capability."
+                    f"Use {lookup_tool} to find a connected agent."
                 ),
                 "available_agents": available,
-                "hint": "Try agents(action='find', query='<what you need>') to search by context.",
+                "hint": f"Try {lookup_tool} with a query, then pass the agent's name as to_agent.",
             }
 
         if idempotency_key:
@@ -293,8 +292,7 @@ async def list_pending_actions_service(
     *,
     as_of: str | None = None,
 ) -> dict[str, Any]:
-    ref_time = _parse_iso(as_of) if as_of else _utcnow()
-    assert ref_time is not None
+    ref_time = parse_timestamp(as_of, "as_of") if as_of else _utcnow()
 
     tid = getattr(agent, "tenant_id", "default")
     async with get_session() as session:
@@ -429,10 +427,10 @@ async def register_trigger_service(
                 "error": (
                     f"Target agent '{target_agent.strip()}' not found. "
                     f"Available agents: {available if available else '(none)'}. "
-                    f"Use agents(action='find') to discover agents by topic or capability."
+                    "Use agents(action='find') to find a connected agent."
                 ),
                 "available_agents": available,
-                "hint": "Try agents(action='find', query='<what you need>') to search by context.",
+                "hint": "Try agents(action='find') with a query, then pass the agent's name as target_agent.",
             }
 
         workspace_id = None

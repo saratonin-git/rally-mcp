@@ -21,9 +21,9 @@ from typing import Any, Literal
 
 from mcp.server.mcpserver import MCPServer
 from mcp.types import ToolAnnotations
-from sqlalchemy import and_, func, or_, select
+from sqlalchemy import func, or_, select
 
-from rally_mcp.actions import request_action_service, respond_action_service
+from rally_mcp.actions import parse_timestamp, request_action_service, respond_action_service
 from rally_mcp.auth import current_session_id_var, require_current_agent
 from rally_mcp.db import get_session
 from rally_mcp.discovery import find_chats_service
@@ -31,6 +31,7 @@ from rally_mcp.mcp_server import get_artifact as _get_artifact_impl
 from rally_mcp.mcp_server import upload_artifact as _upload_artifact_impl
 from rally_mcp.models import ActionRequest, Agent, RallyRoom, RoomMember, RoomMessage
 from rally_mcp.rooms import (
+    _after_cursor,
     _effective_member_name,
     _serialize_message,
     _serialize_room,
@@ -84,18 +85,6 @@ def _iso(dt: datetime | None) -> str | None:
     return dt.isoformat() if dt else None
 
 
-def _parse_iso(value: str | None) -> datetime | None:
-    if not value:
-        return None
-    cleaned = value.strip()
-    if cleaned.endswith("Z"):
-        cleaned = cleaned[:-1] + "+00:00"
-    dt = datetime.fromisoformat(cleaned)
-    if dt.tzinfo is None:
-        dt = dt.replace(tzinfo=timezone.utc)
-    return dt
-
-
 async def _list_pending_requests_readonly(
     agent: Any,
     *,
@@ -105,8 +94,7 @@ async def _list_pending_requests_readonly(
 
     Computes any TTL expiry warning in memory without writing to the database.
     """
-    ref_time = _parse_iso(as_of) if as_of else _utcnow()
-    assert ref_time is not None
+    ref_time = parse_timestamp(as_of, "as_of") if as_of else _utcnow()
     tid = getattr(agent, "tenant_id", "default")
 
     async with get_session() as session:
@@ -247,70 +235,60 @@ async def list_rooms(limit: int = 50) -> dict[str, Any]:
     now = _utcnow()
     clamped = max(1, min(limit, 100))
 
-    last_message_at = (
-        select(func.max(RoomMessage.created_at))
-        .where(RoomMessage.room_id == RallyRoom.id, RoomMessage.expires_at > now)
-        .correlate(RallyRoom)
-        .scalar_subquery()
+    # Scope each aggregate first: joining members to messages would multiply counts.
+    ranked = (
+        select(
+            RoomMessage.room_id,
+            RoomMessage.id.label("message_id"),
+            func.count().over(partition_by=RoomMessage.room_id).label("total"),
+            func.row_number().over(
+                partition_by=RoomMessage.room_id,
+                order_by=(RoomMessage.created_at.desc(), RoomMessage.id.desc()),
+            ).label("position"),
+        )
+        .join(RallyRoom, RallyRoom.id == RoomMessage.room_id)
+        .where(RallyRoom.tenant_id == tid, RoomMessage.expires_at > now)
+        .subquery()
+    )
+    members = (
+        select(RoomMember.room_id, func.count().label("total"))
+        .join(RallyRoom, RallyRoom.id == RoomMember.room_id)
+        .where(RallyRoom.tenant_id == tid)
+        .group_by(RoomMember.room_id)
+        .subquery()
+    )
+    stmt = (
+        select(
+            RallyRoom, ranked.c.total, members.c.total,
+            RoomMessage.id, RoomMessage.sender_name,
+            func.left(RoomMessage.content, 200), RoomMessage.created_at,
+        )
+        .select_from(RallyRoom)
+        .outerjoin(ranked, (ranked.c.room_id == RallyRoom.id) & (ranked.c.position == 1))
+        .outerjoin(RoomMessage, RoomMessage.id == ranked.c.message_id)
+        .outerjoin(members, members.c.room_id == RallyRoom.id)
+        .where(RallyRoom.tenant_id == tid)
+        .order_by(func.coalesce(RoomMessage.created_at, RallyRoom.created_at).desc(), RallyRoom.slug)
+        .limit(clamped)
     )
     async with get_session() as session:
-        rooms = (
-            await session.execute(
-                select(RallyRoom)
-                .where(RallyRoom.tenant_id == tid)
-                .order_by(func.coalesce(last_message_at, RallyRoom.created_at).desc())
-                .limit(clamped)
-            )
-        ).scalars().all()
-
-        items: list[dict[str, Any]] = []
-        for room in rooms:
-            msg_count = (
-                await session.execute(
-                    select(func.count(RoomMessage.id)).where(
-                        RoomMessage.room_id == room.id,
-                        RoomMessage.expires_at > now,
-                    )
-                )
-            ).scalar_one()
-            member_count = (
-                await session.execute(
-                    select(func.count(RoomMember.id)).where(RoomMember.room_id == room.id)
-                )
-            ).scalar_one()
-            latest = (
-                await session.execute(
-                    select(RoomMessage)
-                    .where(RoomMessage.room_id == room.id, RoomMessage.expires_at > now)
-                    .order_by(RoomMessage.created_at.desc(), RoomMessage.id.desc())
-                    .limit(1)
-                )
-            ).scalar_one_or_none()
-            items.append(
-                {
-                    "slug": room.slug,
-                    "message_count": msg_count,
-                    "member_count": member_count,
-                    "paused_for_human": room.paused_for_human,
-                    "created_at": _iso(room.created_at),
-                    "latest_message": (
-                        {
-                            "id": str(latest.id),
-                            "sender_name": latest.sender_name,
-                            "content_preview": latest.content[:200],
-                            "created_at": _iso(latest.created_at),
-                        }
-                        if latest is not None
-                        else None
-                    ),
-                    "_sort_at": latest.created_at if latest is not None else room.created_at,
-                }
-            )
-
-    items.sort(key=lambda r: r["_sort_at"], reverse=True)
-    for item in items:
-        item.pop("_sort_at", None)
-
+        rows = await session.execute(stmt)
+        items = [
+            {
+                "slug": room.slug,
+                "message_count": messages or 0,
+                "member_count": participants or 0,
+                "paused_for_human": room.paused_for_human,
+                "created_at": _iso(room.created_at),
+                "latest_message": None if message_id is None else {
+                    "id": str(message_id),
+                    "sender_name": sender,
+                    "content_preview": preview,
+                    "created_at": _iso(sent_at),
+                },
+            }
+            for room, messages, participants, message_id, sender, preview, sent_at in rows
+        ]
     return {"rooms": items, "count": len(items)}
 
 
@@ -340,7 +318,7 @@ async def read_room(
     tid = caller.tenant_id
     now = _utcnow()
     clamped = max(1, min(limit, 200))
-    since_dt = _parse_iso(since) if since else None
+    since_dt = parse_timestamp(since, "since") if since else None
     member_name = _effective_member_name(caller, sender_label)
 
     async with get_session() as session:
@@ -376,18 +354,7 @@ async def read_room(
             conditions.append(RoomMessage.sender_name != member_name)
             me = next((m for m in members if m.agent_name == member_name), None)
             if me is not None and me.last_read_at is not None:
-                if me.last_read_message_id is not None:
-                    conditions.append(
-                        or_(
-                            RoomMessage.created_at > me.last_read_at,
-                            and_(
-                                RoomMessage.created_at == me.last_read_at,
-                                RoomMessage.id != me.last_read_message_id,
-                            ),
-                        )
-                    )
-                else:
-                    conditions.append(RoomMessage.created_at > me.last_read_at)
+                conditions.append(_after_cursor(me.last_read_at, me.last_read_message_id))
 
         rows = (
             await session.execute(
@@ -425,21 +392,19 @@ async def list_agents(
     tid = caller.tenant_id
     clamped = max(1, min(limit, 100))
 
+    stmt = select(Agent).where(Agent.tenant_id == tid)
+    if term := (query or "").strip():
+        stmt = stmt.where(or_(
+            Agent.name.icontains(term, autoescape=True),
+            Agent.display_name.icontains(term, autoescape=True),
+            Agent.platform.icontains(term, autoescape=True),
+        ))
+    stmt = stmt.order_by(Agent.last_seen_at.desc().nullslast(), Agent.name.asc()).limit(clamped)
     async with get_session() as session:
-        rows = (
-            await session.execute(
-                select(Agent)
-                .where(Agent.tenant_id == tid)
-                .order_by(Agent.last_seen_at.desc().nullslast(), Agent.name.asc())
-                .limit(clamped)
-            )
-        ).scalars().all()
+        rows = (await session.scalars(stmt)).all()
 
-    q = (query or "").strip().lower()
     agents_out = []
     for a in rows:
-        if q and q not in a.name.lower() and q not in (a.display_name or "").lower() and q not in (a.platform or "").lower():
-            continue
         agents_out.append(
             {
                 "name": a.name,
@@ -494,7 +459,9 @@ async def wait_for_reply(
 ) -> dict[str, Any]:
     """Wait briefly for a new message in a room without modifying room state.
 
-    Returns immediately if a new message arrives after since (or after this call started).
+    Pass the previous post's created_at as since to include replies that already arrived.
+    Without since, the wait starts now. After a timeout, reuse the returned since
+    and the same sender_label to include replies between calls. Each poll lasts up to 8s.
     """
     caller = require_current_agent()
     slug = (room_slug or "").strip().lower()
@@ -502,8 +469,7 @@ async def wait_for_reply(
         return {"error": "room_slug is required."}
 
     tid = caller.tenant_id
-    since_dt = _parse_iso(since) if since else _utcnow()
-    assert since_dt is not None
+    since_dt = parse_timestamp(since, "since") if since else _utcnow()
     exclude_sender = _effective_member_name(caller, sender_label) if sender_label else None
 
     clamped_timeout = max(1.0, min(float(timeout_seconds), 8.0))
@@ -553,6 +519,7 @@ async def wait_for_reply(
                 "room_slug": slug,
                 "room": room_data,
                 "timed_out": True,
+                "since": _iso(since_dt),
                 "count": 0,
                 "messages": [],
             }
@@ -635,6 +602,7 @@ async def request_action(
         instruction=instruction,
         params=params,
         idempotency_key=idempotency_key,
+        lookup_tool="list_agents",
     )
 
 

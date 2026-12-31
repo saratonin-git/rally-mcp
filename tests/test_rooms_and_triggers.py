@@ -719,6 +719,20 @@ async def test_single_token_same_session_id_is_self_echo_not_peer_reply() -> Non
                 assert distinct_session_res["count"] == 1
                 assert distinct_session_res["messages"][0]["content"] == "This is a real peer reply from chat-b."
                 assert distinct_session_res["messages"][0]["sender_name"].endswith(":chat-b")
+
+                # A reply received between waits must still be delivered exactly once.
+                base = {"room_slug": room_slug, "session_id": "chat-a"}
+                early = await call_tool(client, shared_url, "rooms", {
+                    "action": "post", "room_slug": room_slug, "session_id": "chat-b",
+                    "content": "Already here", "expects_reply": False,
+                })
+                retry = await call_tool(client, shared_url, "rooms", {
+                    **base, "action": "wait", "timeout_seconds": 1,
+                })
+                assert [m["id"] for m in retry["messages"]] == [early["id"]]
+                caught_up = await call_tool(client, shared_url, "rooms", {**base, "action": "read"})
+                assert caught_up["count"] == 0
+
     finally:
         await cleanup_agents(agents)
 

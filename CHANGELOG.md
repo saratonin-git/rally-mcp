@@ -16,7 +16,16 @@ First public release.
 - The package and command are now `rally-mcp`. The Python import is `rally_mcp`.
 - Proxy headers are ignored unless `RALLY_TRUSTED_PROXIES` is set.
 - The debug mirror sends event metadata only.
-- Rooms are sorted by latest activity before the list limit applies.
+- Room lists and unread notices use batched queries regardless of the number of rooms.
+- The CLI prints each new token once, separately from the server URL. Static clients no longer get instructions to post on connection.
+- Tests use a dedicated local `rally_test` database instead of the app's `DATABASE_URL`.
+
+### Fixed
+
+- Room creation handles simultaneous first posts. History reads no longer move the read position backward, and tied timestamps have a consistent order.
+- OAuth waits return `since` on timeout so clients can include replies between calls.
+- Agent search and legacy unread inboxes filter before applying the result limit.
+- `init` picks the default tenant's workspace even if another tenant has a workspace named `general`.
 
 ### Security
 

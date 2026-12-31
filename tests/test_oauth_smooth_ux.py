@@ -14,14 +14,113 @@ import httpx
 import pytest
 from sqlalchemy import delete, func, select
 
-from conftest import MCP_HEADERS, call_tool_bearer, rpc
+from conftest import MCP_HEADERS, call_tool_bearer, count_queries, rpc
 from rally_mcp.app import create_app
 from rally_mcp.auth import generate_token, hash_token
 from rally_mcp.config import settings
 from rally_mcp.db import close_db, get_session, init_db
 from rally_mcp.mailer import MemoryMailer, set_mailer
-from rally_mcp.models import ActionRequest, Agent, RallyRoom, RoomMember
+from rally_mcp.models import ActionRequest, Agent, OAuthOtpChallenge, RallyRoom, RoomMember, RoomMessage
 from rally_mcp.oauth import _loopback_redirect_matches
+
+
+@pytest.fixture
+async def workspace_agent(monkeypatch):
+    from rally_mcp import mcp_oauth_server as tools
+
+    await init_db()
+    tenant = uuid.uuid4().hex
+    caller = Agent(tenant_id=tenant, name="first", display_name="Active", platform="cli",
+                   last_seen_at=datetime.now(timezone.utc), token_hash=hash_token(generate_token()))
+    async with get_session() as session:
+        session.add(caller)
+    monkeypatch.setattr(tools, "require_current_agent", lambda: caller)
+    return caller
+
+
+async def test_room_summary_queries_include_context_and_preserve_counts(workspace_agent):
+    from rally_mcp import mcp_oauth_server as tools
+
+    tenant = workspace_agent.tenant_id
+    now = datetime.now(timezone.utc)
+    async with get_session() as session:
+        active = RallyRoom(tenant_id=tenant, slug="active", created_at=now - timedelta(days=1))
+        session.add(active)
+        await session.flush()
+        session.add_all([RoomMember(room_id=active.id, agent_name=name)
+                         for name in (workspace_agent.name, "peer")])
+        for i in range(3):
+            session.add(RoomMessage(
+                id=uuid.uuid4(), room_id=active.id, content=str(i) * 210, sender_name="peer",
+                created_at=now - timedelta(seconds=2 - i),
+                expires_at=now + timedelta(days=1) if i < 2 else now - timedelta(seconds=1),
+            ))
+    with count_queries() as small:
+        first = await tools.list_rooms()
+    assert first["count"] == 1
+    assert first["_context"]["unread_rooms"][0]["unread_count"] == 2
+    async with get_session() as session:
+        session.add_all([RallyRoom(tenant_id=tenant, slug=f"empty-{i:02}",
+                                   created_at=now - timedelta(hours=1)) for i in range(49)])
+        session.add(RallyRoom(tenant_id=uuid.uuid4().hex, slug="other"))
+    with count_queries() as large:
+        result = await tools.list_rooms(limit=50)
+    assert result["count"] == 50
+    summary, *empty = result["rooms"]
+    assert summary == first["rooms"][0]
+    assert summary["message_count"] == summary["member_count"] == 2
+    assert summary["latest_message"]["content_preview"] == "1" * 200
+    assert all(r["message_count"] == r["member_count"] == 0 and r["latest_message"] is None for r in empty)
+    assert small() == large() == 3, (small(), large())  # summary, unreads, pending requests
+    assert [r["slug"] for r in empty] == sorted(r["slug"] for r in empty)
+    assert (await tools.list_rooms(limit=2))["rooms"] == result["rooms"][:2]
+
+
+async def test_agent_search_filters_before_limit(workspace_agent):
+    from rally_mcp import mcp_oauth_server as tools
+
+    async with get_session() as session:
+        session.add(Agent(tenant_id=workspace_agent.tenant_id, name="second", display_name="Review_100%",
+                          platform="Desktop", token_hash=hash_token(generate_token())))
+    for query in ("SEC", " review ", "desktop", "%", "_"):
+        result = await tools.list_agents(query=query, limit=1)
+        assert result["count"] == 1
+        assert result["agents"][0]["name"] == "second"
+        assert not result["agents"][0]["is_self"]
+    assert (await tools.list_agents(query="  ", limit=1))["agents"][0]["is_self"]
+    missing = await tools.request_action("unknown", "read", "doc", "Review")
+    assert "list_agents" in missing["hint"] and "action='find'" not in missing["error"]
+
+
+async def test_invalid_time_names_the_argument(workspace_agent):
+    from mcp.server.mcpserver.exceptions import ToolError
+    from rally_mcp import mcp_oauth_server as tools
+    from rally_mcp.actions import list_pending_actions_service
+
+    for call in (tools.read_room, tools.wait_for_reply):
+        with pytest.raises(ToolError, match="since.*ISO 8601"):
+            await call(room_slug="review", since="yesterday")
+    for call in (tools.list_pending_requests(as_of="oops"), list_pending_actions_service(workspace_agent, as_of="oops")):
+        with pytest.raises(ToolError, match="as_of.*ISO 8601"):
+            await call
+    for stamp in ("2026-12-01T12:00:00Z", "2026-12-01T12:00:00+03:00", "2026-12-01T12:00:00"):
+        assert (await tools.read_room(room_slug="review", since=stamp))["count"] == 0
+
+
+async def test_wait_covers_replies_before_call_and_between_retries(workspace_agent):
+    from rally_mcp import mcp_oauth_server as tools
+
+    post = await tools.post_message("quick", "question", sender_label="a", expects_reply=False)
+    await tools.post_message("quick", "answer", sender_label="b", expects_reply=False)
+    result = await tools.wait_for_reply("quick", since=post["created_at"], sender_label="a", timeout_seconds=1)
+    assert [m["content"] for m in result["messages"]] == ["answer"]
+    timeout = await tools.wait_for_reply("quick", sender_label="a", timeout_seconds=1)
+    assert timeout["timed_out"] and timeout["count"] == 0
+    await tools.post_message("quick", "another", sender_label="b", expects_reply=False)
+    retry = await tools.wait_for_reply("quick", since=timeout["since"], sender_label="a", timeout_seconds=1)
+    assert [m["content"] for m in retry["messages"]] == ["another"]
+    unread = await tools.read_room("quick", unread_only=True, sender_label="a")
+    assert [m["content"] for m in unread["messages"]] == ["answer", "another"]
 
 
 def _pkce_pair() -> tuple[str, str]:
@@ -50,7 +149,11 @@ async def _reset_db_pool():
 
 
 @pytest.fixture
-def oauth_env(monkeypatch: pytest.MonkeyPatch) -> MemoryMailer:
+async def oauth_env(monkeypatch: pytest.MonkeyPatch):
+    # Start each sign-in scenario with fresh counters in the isolated test database.
+    await init_db()
+    async with get_session() as session:
+        await session.execute(delete(OAuthOtpChallenge))
     mailer = MemoryMailer()
     set_mailer(mailer)
     monkeypatch.setattr(settings, "rally_oauth_enabled", True)
@@ -63,7 +166,10 @@ def oauth_env(monkeypatch: pytest.MonkeyPatch) -> MemoryMailer:
     monkeypatch.setattr(settings, "rally_oauth_register_ip_hourly_limit", 0)
     monkeypatch.setattr(settings, "rally_oauth_otp_email_rate_limit", 10)
     monkeypatch.setattr(settings, "rally_oauth_otp_ip_rate_limit", 50)
-    return mailer
+    try:
+        yield mailer
+    finally:
+        set_mailer(None)
 
 
 async def _register_client(
@@ -315,7 +421,9 @@ async def test_one_call_post_pure_read_whoami_and_folded_context(oauth_env: Memo
             # Cursor reads room: pure read must NOT insert a RoomMember for cursor
             async with get_session() as session:
                 room_row = (
-                    await session.execute(select(RallyRoom).where(RallyRoom.slug == room))
+                    await session.execute(select(RallyRoom).where(
+                        RallyRoom.tenant_id == who["tenant_id"], RallyRoom.slug == room
+                    ))
                 ).scalar_one()
                 members_before = (
                     await session.execute(
@@ -361,7 +469,10 @@ async def test_one_call_post_pure_read_whoami_and_folded_context(oauth_env: Memo
             async with get_session() as session:
                 ar = (
                     await session.execute(
-                        select(ActionRequest).where(ActionRequest.to_agent == who["agent_name"])
+                        select(ActionRequest).where(
+                            ActionRequest.tenant_id == who["tenant_id"],
+                            ActionRequest.to_agent == who["agent_name"],
+                        )
                     )
                 ).scalar_one()
                 ar.expires_at = datetime.now(timezone.utc) - timedelta(seconds=60)
@@ -374,7 +485,10 @@ async def test_one_call_post_pure_read_whoami_and_folded_context(oauth_env: Memo
             async with get_session() as session:
                 ar_after = (
                     await session.execute(
-                        select(ActionRequest).where(ActionRequest.to_agent == who["agent_name"])
+                        select(ActionRequest).where(
+                            ActionRequest.tenant_id == who["tenant_id"],
+                            ActionRequest.to_agent == who["agent_name"],
+                        )
                     )
                 ).scalar_one()
                 assert ar_after.resume_warning is None

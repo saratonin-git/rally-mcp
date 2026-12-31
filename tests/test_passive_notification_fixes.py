@@ -8,6 +8,7 @@ from datetime import datetime, timedelta, timezone
 import pytest
 from sqlalchemy import select
 
+from conftest import count_queries
 from rally_mcp.db import close_db, get_session, init_db
 from rally_mcp.models import Agent, RallyRoom, RoomMember, RoomMessage
 from rally_mcp.rooms import check_unread_notifications
@@ -45,6 +46,54 @@ async def _room(tenant: str, slug: str, members: list[str], messages: int = 1):
 
 
 @pytest.mark.asyncio
+async def test_tied_messages_page_once_and_match_notifications(monkeypatch):
+    from rally_mcp import mcp_oauth_server as tools
+    from rally_mcp.rooms import read_room_service
+
+    await init_db()
+    try:
+        agent = await _agent(uuid.uuid4().hex, "reader")
+        room_id, stamp = await _room(agent.tenant_id, "ties", [agent.name], messages=0)
+        async with get_session() as session:
+            rows = [_message(room_id, str(i), stamp) for i in range(3)]
+            session.add_all(rows)
+            await session.flush()
+            ids = sorted(str(row.id) for row in rows)
+        monkeypatch.setattr(tools, "require_current_agent", lambda: agent)
+        for index, expected in enumerate(ids):
+            page = await read_room_service(agent, room_slug="ties", limit=1)
+            assert [msg["id"] for msg in page["messages"]] == [expected]
+            remaining = ids[index + 1:]
+            preview = await tools.read_room("ties", unread_only=True)
+            assert [msg["id"] for msg in preview["messages"]] == remaining
+            notes = await check_unread_notifications(agent)
+            if remaining:
+                assert notes[0]["unread_count"] == len(remaining)
+                assert notes[0]["latest"]["id"] == ids[-1]
+            else:
+                assert notes == []
+        assert (await read_room_service(agent, room_slug="ties"))["count"] == 0
+    finally:
+        await close_db()
+
+
+@pytest.mark.asyncio
+async def test_history_does_not_rewind_a_read_cursor():
+    from rally_mcp.rooms import read_room_service
+
+    await init_db()
+    try:
+        agent = await _agent(uuid.uuid4().hex, "reader")
+        await _room(agent.tenant_id, "history", [agent.name], messages=3)
+        assert (await read_room_service(agent, room_slug="history"))["count"] == 3
+        history = await read_room_service(agent, room_slug="history", unread_only=False, limit=1)
+        assert history["count"] == 1
+        assert (await read_room_service(agent, room_slug="history"))["count"] == 0
+    finally:
+        await close_db()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "wildcard,similar",
     [
@@ -73,6 +122,34 @@ async def test_notifications_match_agent_name_literally(wildcard: str, similar: 
 
         specific = await check_unread_notifications(agent, session_id="chat-a")
         assert [n["room_slug"] for n in specific] == [f"session-{suffix}"]
+    finally:
+        await close_db()
+
+
+@pytest.mark.asyncio
+async def test_unread_query_count_and_session_cursors():
+    await init_db()
+    try:
+        tenant = uuid.uuid4().hex
+        agent = await _agent(tenant, "reader")
+        room_id, stamp = await _room(tenant, "first", ["reader:a", "reader:b"], messages=2)
+        async with get_session() as session:
+            member = await session.scalar(select(RoomMember).where(
+                RoomMember.room_id == room_id, RoomMember.agent_name == "reader:a"
+            ))
+            member.last_read_at = stamp  # Legacy cursor, without a message ID.
+        with count_queries() as small:
+            one = await check_unread_notifications(agent, session_id="a")
+        assert [n["unread_count"] for n in one] == [1]
+        other = await check_unread_notifications(agent, session_id="b")
+        assert [n["unread_count"] for n in other] == [2]
+        assert sorted(n["unread_count"] for n in await check_unread_notifications(agent)) == [1, 2]
+        for index in range(49):
+            await _room(tenant, f"room-{index}", ["reader:a"])
+        with count_queries() as large:
+            notes = await check_unread_notifications(agent, session_id="a")
+        assert len(notes) == 50 and all(n["unread_count"] == 1 for n in notes)
+        assert small() == large() == 1, (small(), large())
     finally:
         await close_db()
 

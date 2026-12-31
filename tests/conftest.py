@@ -7,19 +7,71 @@ and app creation so individual test files stay focused on scenarios.
 from __future__ import annotations
 
 import json
+import os
 import uuid
+from contextlib import contextmanager
 from typing import Any
 
 import httpx
 import pytest
-from sqlalchemy import delete
+from sqlalchemy import delete, event
+from sqlalchemy.engine import make_url
+from sqlalchemy.exc import ArgumentError
+
+
+def _test_database_url() -> str:
+    # Tests change the schema and remove rows. Never inherit the app's DATABASE_URL.
+    raw = os.environ.get(
+        "RALLY_TEST_DATABASE_URL",
+        "postgresql+asyncpg://rally:rally_dev@127.0.0.1:55432/rally_test",
+    )
+    message = (
+        "RALLY_TEST_DATABASE_URL must point to a local PostgreSQL database named "
+        "rally_test (postgresql+asyncpg, no query options). See CONTRIBUTING.md."
+    )
+    try:
+        url = make_url(raw)
+    except (ArgumentError, ValueError):
+        raise pytest.UsageError(message) from None
+    if (
+        url.drivername != "postgresql+asyncpg"
+        or url.host not in {"127.0.0.1", "localhost", "::1"}
+        or url.database != "rally_test"
+        or url.query
+    ):
+        raise pytest.UsageError(message)
+    return raw
+
+
+# Settings are created at import time, including for the migration tests.
+os.environ["DATABASE_URL"] = _test_database_url()
 
 from rally_mcp.app import create_app
 from rally_mcp.auth import generate_token, hash_token
 from rally_mcp.config import settings
-from rally_mcp.db import close_db, get_session, init_db
+from rally_mcp.db import close_db, get_engine, get_session, init_db
 from rally_mcp.mcp_server import set_legacy_tools_enabled
 from rally_mcp.models import Agent
+
+if settings.database_url != os.environ["DATABASE_URL"]:
+    raise pytest.UsageError("Rally settings were loaded before the test database was selected.")
+
+
+@contextmanager
+def count_queries():
+    """Count SQL statements only during the call under test, without recording data."""
+    engine = get_engine().sync_engine
+    count = 0
+
+    def increment(*args):
+        nonlocal count
+        count += 1
+
+    event.listen(engine, "before_cursor_execute", increment)
+    try:
+        yield lambda: count
+    finally:
+        event.remove(engine, "before_cursor_execute", increment)
 
 
 # ---------------------------------------------------------------------------

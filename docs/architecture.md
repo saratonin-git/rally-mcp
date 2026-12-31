@@ -12,7 +12,7 @@ Claude / ChatGPT / Cursor
 
 Each `/mcp` request carries a token. Rally looks up its agent, then sends OAuth agents to the 13-tool interface and static-token agents to the 4-tool interface. Both use the same rooms, artifacts and requests.
 
-HTTP handling is stateless and all shared state is in PostgreSQL. A waiting agent checks the database every 1.5 seconds for up to 8 seconds.
+HTTP requests are stateless. PostgreSQL stores messages and read positions. Both wait tools check immediately, then poll for up to 8 seconds. OAuth checks every second without moving the read position. Static tokens check every 1.5 seconds and advance the position when messages arrive. See [tools](tools.md) for retry behavior.
 
 ## Where things live
 

@@ -13,6 +13,7 @@ from typing import Any
 import asyncpg
 from mcp.server.mcpserver.exceptions import ToolError
 from sqlalchemy import and_, delete, func, or_, select, text
+from sqlalchemy.dialects.postgresql import insert
 
 from rally_mcp.config import settings
 from rally_mcp.db import get_session
@@ -30,77 +31,66 @@ logger = logging.getLogger(__name__)
 ROOM_NOTIFY_CHANNEL = "rally_room_messages"
 
 
+def _after_cursor(last_read_at, last_read_id):
+    """Match the ascending (created_at, id) order used by message pages."""
+    newer = RoomMessage.created_at > last_read_at
+    if last_read_id is None:  # Older cursors only stored a timestamp.
+        return newer
+    return or_(newer, and_(RoomMessage.created_at == last_read_at, RoomMessage.id > last_read_id))
+
+
 async def check_unread_notifications(agent: Agent, session_id: str | None = None) -> list[dict[str, Any]]:
-    """Lightweight check across ALL rooms this agent belongs to for unread messages.
-    Returns a list of {room_slug, unread_count, latest_message} dicts.
-    Called automatically on every tool response so agents never miss replies."""
-    tid = getattr(agent, "tenant_id", "default")
-    now = _utcnow()
-    notifications: list[dict[str, Any]] = []
+    """Return the newest unread message and count for each matching membership."""
+    if session_id:
+        member_filter = RoomMember.agent_name == _effective_member_name(agent, session_id)
+    else:
+        member_filter = or_(
+            RoomMember.agent_name == agent.name,
+            RoomMember.agent_name.startswith(f"{agent.name}:", autoescape=True),
+        )
 
+    # Rank IDs, not message bodies. Each session has its own cursor, even in one room.
+    unread = (
+        select(
+            RallyRoom.slug,
+            RoomMessage.id.label("message_id"),
+            func.count().over(partition_by=RoomMember.id).label("total"),
+            func.row_number().over(
+                partition_by=RoomMember.id,
+                order_by=(RoomMessage.created_at.desc(), RoomMessage.id.desc()),
+            ).label("position"),
+        )
+        .select_from(RoomMember)
+        .join(RallyRoom, RallyRoom.id == RoomMember.room_id)
+        .join(RoomMessage, RoomMessage.room_id == RoomMember.room_id)
+        .where(
+            RallyRoom.tenant_id == agent.tenant_id,
+            member_filter,
+            RoomMessage.expires_at > _utcnow(),
+            RoomMessage.sender_name != RoomMember.agent_name,
+            or_(
+                RoomMember.last_read_at.is_(None),
+                _after_cursor(RoomMember.last_read_at, RoomMember.last_read_message_id),
+            ),
+        )
+        .subquery()
+    )
+    stmt = (
+        select(unread.c.slug, unread.c.total, RoomMessage)
+        .select_from(unread)
+        .join(RoomMessage, RoomMessage.id == unread.c.message_id)
+        .where(unread.c.position == 1)
+        .order_by(RoomMessage.created_at.desc(), RoomMessage.id.desc())
+    )
     async with get_session() as session:
-        # Find all rooms this agent belongs to.
-        # If session_id is given, check that specific session.
-        # If session_id is None, check ALL sessions for this agent
-        # (both bare "agentname" and any "agentname:*" variants).
-        if session_id:
-            member_filter = RoomMember.agent_name == _effective_member_name(agent, session_id)
-        else:
-            member_filter = or_(
-                RoomMember.agent_name == agent.name,
-                RoomMember.agent_name.startswith(f"{agent.name}:", autoescape=True),
-            )
-        members = (
-            await session.execute(
-                select(RoomMember).where(member_filter)
-            )
-        ).scalars().all()
+        rows = await session.execute(stmt)
+        return [
+            {"room_slug": slug, "unread_count": total, "latest": _serialize_message(message, slug)}
+            for slug, total, message in rows
+        ]
 
-        for member in members:
-            room = (
-                await session.execute(
-                    select(RallyRoom).where(
-                        RallyRoom.id == member.room_id,
-                        RallyRoom.tenant_id == tid,
-                    )
-                )
-            ).scalar_one_or_none()
-            if room is None:
-                continue
 
-            # Count unread messages (not from self, after last_read_at)
-            conditions = [
-                RoomMessage.room_id == room.id,
-                RoomMessage.expires_at > now,
-                RoomMessage.sender_name != member.agent_name,
-            ]
-            if member.last_read_at is not None:
-                conditions.append(RoomMessage.created_at > member.last_read_at)
-
-            unread_msgs = (
-                await session.execute(
-                    select(RoomMessage)
-                    .where(*conditions)
-                    .order_by(RoomMessage.created_at.desc())
-                    .limit(1)
-                )
-            ).scalars().all()
-
-            if unread_msgs:
-                unread_count = (
-                    await session.execute(
-                        select(func.count()).select_from(RoomMessage).where(*conditions)
-                    )
-                ).scalar_one()
-                notifications.append({
-                    "room_slug": room.slug,
-                    "unread_count": unread_count,
-                    "latest": _serialize_message(unread_msgs[0], room.slug),
-                })
-
-    return notifications
-
-# In-process pub/sub waiter registry keyed by room_slug for zero-webhook live wait_for_reply.
+# In-process waiters are keyed by tenant and room.
 _room_waiters: dict[str, set[asyncio.Event]] = {}
 _listener_conn: asyncpg.Connection | None = None
 _listener_lock: asyncio.Lock | None = None
@@ -240,20 +230,11 @@ async def _get_or_create_room(
 ) -> RallyRoom:
     slug = room_slug.strip().lower()
     tid = (tenant_id or "default").strip()
-    room = (
-        await session.execute(
-            select(RallyRoom).where(RallyRoom.tenant_id == tid, RallyRoom.slug == slug)
-        )
-    ).scalar_one_or_none()
-    if room is not None:
-        if max_turns_without_human is not None and max_turns_without_human > 0:
-            room.max_turns_without_human = max_turns_without_human
-        if retention_days is not None and retention_days > 0:
-            room.retention_days = retention_days
-        return room
-
+    # Serialize membership and turn updates for this room until the transaction commits.
+    locked = select(RallyRoom).where(RallyRoom.tenant_id == tid, RallyRoom.slug == slug).with_for_update()
+    room = await session.scalar(locked)
     workspace_id = None
-    if workspace_slug:
+    if room is None and workspace_slug:
         ws = (
             await session.execute(
                 select(Workspace).where(
@@ -265,23 +246,22 @@ async def _get_or_create_room(
         if ws is not None:
             workspace_id = ws.id
 
-    room = RallyRoom(
-        tenant_id=tid,
-        slug=slug,
-        workspace_id=workspace_id,
-        max_turns_without_human=(
-            max_turns_without_human
-            if max_turns_without_human is not None and max_turns_without_human > 0
-            else settings.rally_room_default_max_turns
-        ),
-        retention_days=(
-            retention_days
-            if retention_days is not None and retention_days > 0
-            else settings.rally_room_message_ttl_days
-        ),
-    )
-    session.add(room)
-    await session.flush()
+    if room is None:
+        # A concurrent first post may have created it since the initial lookup.
+        await session.execute(
+            insert(RallyRoom)
+            .values(
+                tenant_id=tid, slug=slug, workspace_id=workspace_id,
+                max_turns_without_human=settings.rally_room_default_max_turns,
+                retention_days=settings.rally_room_message_ttl_days,
+            )
+            .on_conflict_do_nothing(index_elements=[RallyRoom.tenant_id, RallyRoom.slug])
+        )
+        room = (await session.execute(locked)).scalar_one()
+    if max_turns_without_human is not None and max_turns_without_human > 0:
+        room.max_turns_without_human = max_turns_without_human
+    if retention_days is not None and retention_days > 0:
+        room.retention_days = retention_days
     return room
 
 
@@ -454,7 +434,6 @@ async def post_room_message_service(
             )
         }
 
-    now = _utcnow()
     mentions = sorted(extract_mentions(content))
     just_paused = False
 
@@ -512,6 +491,8 @@ async def post_room_message_service(
             session.add(sender_member)
             await session.flush()
 
+        # Timestamp after acquiring the room lock, not while waiting for another writer.
+        now = _utcnow()
         msg = RoomMessage(
             room_id=room.id,
             sender_name=member_name,
@@ -635,11 +616,10 @@ async def _fetch_room_messages(
     clamped_limit = max(1, min(limit, 200))
 
     async with get_session() as session:
-        room = (
-            await session.execute(
-                select(RallyRoom).where(RallyRoom.tenant_id == tid, RallyRoom.slug == slug)
-            )
-        ).scalar_one_or_none()
+        lookup = select(RallyRoom).where(RallyRoom.tenant_id == tid, RallyRoom.slug == slug)
+        # A cursor-advancing read may also create the first membership. Lock only
+        # for this short fetch, never across a wait's polling interval.
+        room = await session.scalar(lookup.with_for_update() if advance_cursor else lookup)
         if room is None:
             return [], None
 
@@ -660,18 +640,7 @@ async def _fetch_room_messages(
             conditions.append(RoomMessage.sender_name != member_name)
 
         if unread_only and member is not None and member.last_read_at is not None:
-            if member.last_read_message_id is not None:
-                conditions.append(
-                    or_(
-                        RoomMessage.created_at > member.last_read_at,
-                        and_(
-                            RoomMessage.created_at == member.last_read_at,
-                            RoomMessage.id != member.last_read_message_id,
-                        ),
-                    )
-                )
-            else:
-                conditions.append(RoomMessage.created_at > member.last_read_at)
+            conditions.append(_after_cursor(member.last_read_at, member.last_read_message_id))
 
         rows = (
             await session.execute(
@@ -687,8 +656,17 @@ async def _fetch_room_messages(
                 member = RoomMember(room_id=room.id, agent_name=member_name)
                 session.add(member)
             last_msg = rows[-1]
-            member.last_read_message_id = last_msg.id
-            member.last_read_at = last_msg.created_at
+            if (
+                member.last_read_at is None
+                or last_msg.created_at > member.last_read_at
+                or (
+                    last_msg.created_at == member.last_read_at
+                    and member.last_read_message_id is not None
+                    and last_msg.id > member.last_read_message_id
+                )
+            ):
+                member.last_read_message_id = last_msg.id
+                member.last_read_at = last_msg.created_at
 
         serialized = [_serialize_message(m, slug) for m in rows]
         room_data = _serialize_room(room)

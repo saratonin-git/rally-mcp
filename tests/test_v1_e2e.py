@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import uuid
-from typing import Any
+from datetime import datetime, timedelta, timezone
 
 import httpx
 import pytest
@@ -17,6 +17,46 @@ from rally_mcp.mcp_server import set_legacy_tools_enabled
 from rally_mcp.models import Agent, Artifact, Handoff, Message, Workspace
 
 from conftest import MCP_HEADERS, rpc, call_tool
+
+
+@pytest.mark.asyncio
+async def test_older_unread_messages_survive_inbox_and_thread_limits(monkeypatch):
+    from rally_mcp import mcp_server as tools
+
+    tenant = uuid.uuid4().hex
+    reader = Agent(tenant_id=tenant, name="reader", display_name="Reader", capabilities=[])
+    monkeypatch.setattr(tools, "require_current_agent", lambda: reader)
+    await init_db()
+    try:
+        now = datetime.now(timezone.utc)
+        async with get_session() as session:
+            workspace = Workspace(tenant_id=tenant, slug="project", name="Project", created_by="peer")
+            session.add(workspace)
+            session.add(Agent(tenant_id=tenant, name="peer", display_name="Peer",
+                              token_hash=hash_token(generate_token())))
+            await session.flush()
+            for workspace_id, page_size in ((None, 50), (workspace.id, 20)):
+                for index in range(page_size + 1):
+                    session.add(Message(
+                        tenant_id=tenant, workspace_id=workspace_id, from_agent="peer",
+                        to_agent=None if workspace_id else reader.name,
+                        content=f"@reader message {index}", created_at=now + timedelta(seconds=index),
+                        read_by=["peer", "reader"] if index else ["peer"],
+                    ))
+
+        inbox = await tools.check_inbox(mark_as_read=False)
+        for key in ("unread_dms", "unread_mentions"):
+            assert [m["content"] for m in inbox[key]] == ["@reader message 0"]
+        for target in ("peer", "project"):
+            result = await tools.read_messages(target, limit=1, unread_only=True)
+            assert [m["content"] for m in result["messages"]] == ["@reader message 0"]
+        caught_up = await tools.check_inbox()
+        assert caught_up["unread_dms"] == caught_up["unread_mentions"] == []
+    finally:
+        async with get_session() as session:
+            for model in (Message, Workspace, Agent):
+                await session.execute(delete(model).where(model.tenant_id == tenant))
+        await close_db()
 
 
 @pytest.mark.asyncio
@@ -166,7 +206,7 @@ async def test_grok_and_simtheory_end_to_end() -> None:
                 await call_tool(
                     client,
                     "/mcp",
-                    "workspaces", {"action": "post_message", "target": grok_name, "content": "All done, babe! Spec implemented."},
+                    "workspaces", {"action": "post_message", "target": grok_name, "content": "All done. Spec implemented."},
                     headers=sim_headers,
                 )
 
