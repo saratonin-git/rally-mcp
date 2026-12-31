@@ -1,4 +1,4 @@
-FROM python:3.12-slim AS builder
+FROM python:3.15-slim AS builder
 
 WORKDIR /build
 ENV PYTHONUNBUFFERED=1 \
@@ -14,7 +14,7 @@ COPY src ./src
 # Install exactly the locked dependency versions.
 RUN uv sync --frozen --no-dev --no-editable --no-cache
 
-FROM python:3.12-slim
+FROM python:3.15-slim
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
