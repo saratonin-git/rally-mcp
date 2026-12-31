@@ -183,7 +183,7 @@ async def request_action_service(
 
     tid = getattr(agent, "tenant_id", "default")
     async with get_session() as session:
-        # --- Fix #3 & #4: Validate target agent exists, return actionable error if not ---
+        # Validate target agent exists, return actionable error if not
         target = (
             await session.execute(
                 select(Agent).where(

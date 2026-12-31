@@ -110,7 +110,7 @@ async def test_plain_http_redirects_to_https(tmp_path, monkeypatch):
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
         r = await client.get("/?a=1", headers={"CF-Visitor": '{"scheme":"http"}', "Host": "rallymcp.com"})
         assert r.status_code == 301 and r.headers["location"] == "https://rallymcp.com/?a=1"
-        # Behind the tunnel Traefik reports X-Forwarded-Proto: http for HTTPS visitors too.
+        # Some reverse proxies report X-Forwarded-Proto: http for HTTPS visitors too.
         r = await client.get("/", headers={"X-Forwarded-Proto": "http", "CF-Visitor": '{"scheme":"https"}', "Host": "rallymcp.com"})
         assert r.status_code == 200
         r = await client.get("/", headers={"X-Forwarded-Proto": "http", "Host": "rallymcp.com"})

@@ -34,14 +34,14 @@ DEFAULT_WEBHOOK_EVENTS: list[str] = [
     "workspace.message",
     "artifact.uploaded",
 ]
-PRD08_WEBHOOK_EVENTS: list[str] = [
+ROOM_AND_ACTION_WEBHOOK_EVENTS: list[str] = [
     "room.message",
     "room.paused_for_human",
     "trigger.fired",
     "action.requested",
     "action.resolved",
 ]
-VALID_WEBHOOK_EVENTS: set[str] = set(DEFAULT_WEBHOOK_EVENTS) | set(PRD08_WEBHOOK_EVENTS)
+VALID_WEBHOOK_EVENTS: set[str] = set(DEFAULT_WEBHOOK_EVENTS) | set(ROOM_AND_ACTION_WEBHOOK_EVENTS)
 
 # Retry delays (seconds) after the initial failed attempt.
 # Module-level so tests can override to fast values.
@@ -548,7 +548,7 @@ async def _deliver_targeted_direct(
     sender_name: str | None = None,
     tenant_id: str = "default",
 ) -> None:
-    """Deliver a PRD 08 targeted event to a specific agent (via room webhook_url or AgentWebhook)."""
+    """Deliver a targeted event to a specific agent (via room webhook_url or AgentWebhook)."""
     try:
         if sender_name and target_agent == sender_name:
             return
@@ -634,7 +634,7 @@ def dispatch_event(
 
     Supports both:
     - v1 keyword-based dispatch (`event=..., sender=..., workspace=..., data=...`)
-    - PRD 08 targeted dispatch (`dispatch_event(event_type, target_agent, payload, ...)`)
+    - Targeted dispatch (`dispatch_event(event_type, target_agent, payload, ...)`)
     """
     try:
         asyncio.get_running_loop()
@@ -680,7 +680,7 @@ async def emit_targeted_event(
     sender_name: str | None = None,
     tenant_id: str = "default",
 ) -> None:
-    """Invoke `dispatch_event` for PRD 08 targeted notifications (supports sync or async test hooks)."""
+    """Invoke `dispatch_event` for targeted notifications (supports sync or async test hooks)."""
     if sender_name and target_agent == sender_name:
         return
     result = dispatch_event(

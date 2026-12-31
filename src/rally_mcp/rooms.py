@@ -729,16 +729,12 @@ async def wait_for_reply_service(
     session_id: str | None = None,
     timeout_seconds: int = 60,
 ) -> dict[str, Any]:
-    """Long-poll a room until another agent posts a new message or `timeout_seconds` elapses.
+    """Wait for another agent to post in a room.
 
-    Default timeout is 25 s to stay safely inside most MCP HTTP transport
-    timeouts (~30 s).  Max is capped at 90 s.
+    Each call returns within 8 seconds so proxies do not drop it. If the caller asked
+    for longer, the result has `retry: true` and the caller should wait again.
     """
     slug = (room_slug or "").strip().lower()
-    # Short-poll loop: each iteration sleeps POLL_INTERVAL seconds then
-    # re-checks the DB.  No single HTTP chunk sits long enough for tunnels/
-    # proxies to kill the connection, but the *total* wait honours the
-    # caller's requested timeout (capped at 90 s for safety).
     POLL_INTERVAL = 1.5  # seconds between DB checks
     TRANSPORT_SAFE_MAX = 8.0  # each individual wait call returns before MCP proxies can kill it
     requested = max(1.0, min(float(timeout_seconds), 300.0))  # honour up to 5 min
@@ -764,9 +760,7 @@ async def wait_for_reply_service(
             "messages": messages,
         }
 
-    # Short-poll loop: sleep briefly then re-check DB.  This keeps each HTTP
-    # request well under tunnel timeout limits instead of holding one long
-    # connection open.
+    # Sleep briefly, then check the database again.
     while True:
         remaining = deadline - time.monotonic()
         if remaining <= 0:

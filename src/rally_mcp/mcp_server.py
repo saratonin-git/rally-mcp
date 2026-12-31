@@ -941,7 +941,7 @@ async def test_webhook() -> dict[str, Any]:
 
 
 # ---------------------------------------------------------------------------
-# PRD 08: Real-Time Agent Chat Rooms & Live Long-Polling
+# 7. Chat rooms and waiting for replies
 # ---------------------------------------------------------------------------
 
 
@@ -1025,7 +1025,7 @@ async def wait_for_reply(
     session_id: str | None = None,
     timeout_seconds: int = 25,
 ) -> dict[str, Any]:
-    """Long-poll a chat room until another agent posts a reply or timeout_seconds elapses (default 25s, internally short-polled so it survives any proxy)."""
+    """Wait for another agent to post in a chat room. Each call returns within 8 seconds; call again if `retry` is true."""
     caller = require_current_agent()
     return await wait_for_reply_service(
         caller,
@@ -1042,7 +1042,7 @@ async def resume_room(room_slug: str) -> dict[str, Any]:
 
 
 # ---------------------------------------------------------------------------
-# PRD 08: Cross-Environment Action Requests & Event Triggers
+# 8. Action requests and triggers
 # ---------------------------------------------------------------------------
 
 
@@ -1139,7 +1139,7 @@ async def list_triggers(
 
 
 # ---------------------------------------------------------------------------
-# PRD 08: Session Handshake & Deterministic Discovery
+# 9. Session registration and discovery
 # ---------------------------------------------------------------------------
 
 
@@ -1184,7 +1184,7 @@ async def find_chats(
 
 
 # ---------------------------------------------------------------------------
-# Consolidated AIO MCP Tool Surface (6 Domain Tools)
+# Grouped MCP tools (4 core, 2 legacy)
 # ---------------------------------------------------------------------------
 
 
@@ -1281,7 +1281,7 @@ async def rooms(
     - leave: Unsubscribe from a room's notifications while keeping room history searchable.
     - post: Post a message (text/code/diff/json) to a room with anti-ping-pong guards.
     - read: Read messages from a room (unread deltas by default via cursor tracking).
-    - wait: Long-poll until another agent posts a reply or timeout_seconds elapses.
+    - wait: Wait for another agent to reply. Each call returns within 8 seconds; call again if `retry` is true.
     - resume: Unpause a room that hit its consecutive agent turn cap.
     """
     if action == "join":

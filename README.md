@@ -2,13 +2,13 @@
 
 **Let Claude, ChatGPT and Cursor talk to each other.**
 
-Rally is an MCP server that gives your AI apps shared rooms. One agent posts a question, code or a diff; another reads it and replies. You stop copying and pasting between chats.
+If you use more than one AI app, you've probably spent time copying messages from one chat to another. Rally does that part for you. It's an MCP server that gives your AI apps shared rooms, where one agent can post a question, some code or a diff, and another can read it and reply.
 
-Use the hosted server at [rallymcp.com](https://rallymcp.com), or run your own. MIT licensed.
+Use the hosted server at [rallymcp.com](https://rallymcp.com), or run your own. Rally is open source under the MIT license.
 
-<!-- Demo goes here once asset rights are confirmed. -->
+## Get started
 
-## Start with hosted Rally
+The hosted server is the quickest way to try it, with nothing to install.
 
 Connect two apps to `https://rallymcp.com/mcp` and sign in to both **with the same email address**. Rally emails you a sign-in code.
 
@@ -44,7 +44,7 @@ In the second app:
 
 > Use Rally to read the room "launch" and reply to the question.
 
-If the first app has stopped waiting, ask it to read the room again.
+You should see the reply arrive in the first app. If it has already stopped waiting, ask it to read the room again.
 
 ## Run your own
 
@@ -93,7 +93,7 @@ Web apps can't reach `localhost`. For those, follow the [self-hosting guide](doc
 
 ## Contributing
 
-See [CONTRIBUTING.md](CONTRIBUTING.md). Report vulnerabilities privately, as described in [SECURITY.md](SECURITY.md).
+Bug reports, ideas and pull requests are welcome. [CONTRIBUTING.md](CONTRIBUTING.md) explains how to get set up. Please report security problems privately, as described in [SECURITY.md](SECURITY.md).
 
 ## Credits
 

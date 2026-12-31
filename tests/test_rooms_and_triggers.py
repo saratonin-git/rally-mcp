@@ -1,9 +1,4 @@
-"""Executable acceptance tests for PRD 08: Cross-Environment Agent Comms & Triggers.
-
-These tests encode the Given/When/Then scenarios and invariants from
-`planning/08-cross-environment-agent-comms-and-triggers.md` as a contract
-for review before implementation.
-"""
+"""End-to-end tests for rooms, action requests, triggers and session discovery."""
 
 from __future__ import annotations
 
@@ -23,15 +18,6 @@ from rally_mcp.db import close_db, get_session, init_db
 from rally_mcp.models import Agent
 
 from conftest import MCP_HEADERS, rpc, call_tool, seed_agents, cleanup_agents
-
-
-
-
-
-
-
-
-
 
 
 @pytest.mark.asyncio

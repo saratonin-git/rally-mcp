@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "rally-mcp"
 version = "0.2.0"
-description = "Cross-platform MCP hub for AI agents — no more handovers."
+description = "Shared rooms that let Claude, ChatGPT, Cursor and other AI agents talk to each other."
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]
