@@ -112,6 +112,8 @@ def _validate_redirect_uri(uri: str) -> None:
         raise RegistrationError("invalid_redirect_uri", f"Unsupported redirect_uri scheme: {scheme!r}")
     if parsed.fragment:
         raise RegistrationError("invalid_redirect_uri", "redirect_uri must not contain a fragment")
+    if scheme in ("http", "https") and not (parsed.hostname or "").strip():
+        raise RegistrationError("invalid_redirect_uri", "http/https redirect_uri must include a hostname")
     if scheme == "http":
         host = (parsed.hostname or "").lower()
         if host not in _LOOPBACK_HOSTS:
@@ -636,14 +638,20 @@ async def _provision_user_and_agent(email: str, client_id: str) -> tuple[OAuthUs
         ).scalar_one_or_none()
         if user is None:
             await session.execute(text("SELECT pg_advisory_xact_lock(72616703)"))
-            total_users = (await session.execute(select(func.count(OAuthUser.id)))).scalar_one()
-            if settings.rally_oauth_max_signups > 0 and total_users >= settings.rally_oauth_max_signups:
-                raise SignupLimitError("Rally beta sign-ups are currently full.")
-            # Dedicated tenant per verified email; guaranteed never to be "default".
-            tenant_id = f"usr_{uuid.uuid4().hex[:16]}"
-            user = OAuthUser(email=email, tenant_id=tenant_id, last_login_at=now)
-            session.add(user)
-            await session.flush()
+            user = (
+                await session.execute(select(OAuthUser).where(OAuthUser.email == email).with_for_update())
+            ).scalar_one_or_none()
+            if user is None:
+                total_users = (await session.execute(select(func.count(OAuthUser.id)))).scalar_one()
+                if settings.rally_oauth_max_signups > 0 and total_users >= settings.rally_oauth_max_signups:
+                    raise SignupLimitError("Rally beta sign-ups are currently full.")
+                # Dedicated tenant per verified email; guaranteed never to be "default".
+                tenant_id = f"usr_{uuid.uuid4().hex[:16]}"
+                user = OAuthUser(email=email, tenant_id=tenant_id, last_login_at=now)
+                session.add(user)
+                await session.flush()
+            else:
+                user.last_login_at = now
         else:
             user.last_login_at = now
 
