@@ -191,7 +191,7 @@ def create_app() -> FastAPI:
             "version": __version__,
         }
 
-    # Public website content is maintained separately in the rally-web repository.
+    # Optional website content, served from RALLY_WEB_DIR or RALLY_WEB_BUNDLE.
     application.add_api_route("/", serve_core, methods=["GET"], response_class=HTMLResponse)
     application.add_api_route("/.well-known/mcp.json", serve_core, methods=["GET"], response_class=JSONResponse)
     application.add_api_route("/llms.txt", serve_core, methods=["GET"], response_class=PlainTextResponse)
