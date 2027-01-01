@@ -8,6 +8,7 @@ import httpx
 import pytest
 from sqlalchemy import text
 
+from rally_mcp import __version__
 from rally_mcp.app import create_app
 from rally_mcp.auth import generate_token, hash_token
 from rally_mcp.db import close_db, get_session, init_db
@@ -98,7 +99,7 @@ async def test_tool_calls_increment_daily_counters_without_content() -> None:
                 headers={**MCP_HEADERS, "Authorization": f"Bearer {token}"},
             )
             health = await client.get("/health")
-            assert health.json()["version"] == "0.4.9"
+            assert health.json()["version"] == __version__
     await flush_tool_usage()
     rows = await _rows(tenant)
     by_tool = {r[1]: r for r in rows}
