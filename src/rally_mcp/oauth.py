@@ -734,6 +734,29 @@ def _legal_links() -> str:
     return f'<p class="legal">{" &middot; ".join(items)}</p>' if items else ""
 
 
+# Double-submit CSRF cookie for the sign-in forms. __Host- requires Secure, Path=/ and no Domain,
+# so other hosts cannot set it. SameSite=Lax keeps it off cross-site POSTs.
+CSRF_COOKIE_NAME = "__Host-rally_csrf"
+
+
+def _csrf_cookie_ok(request: Request, csrf: str) -> bool:
+    cookie = request.cookies.get(CSRF_COOKIE_NAME, "")
+    return bool(cookie) and bool(csrf) and hmac.compare_digest(cookie.encode(), csrf.encode())
+
+
+def _set_csrf_cookie(resp: HTMLResponse, csrf_token: str) -> HTMLResponse:
+    resp.set_cookie(
+        CSRF_COOKIE_NAME,
+        csrf_token,
+        max_age=max(60, int(settings.rally_oauth_login_tx_ttl_seconds)),
+        path="/",
+        secure=True,
+        httponly=True,
+        samesite="lax",
+    )
+    return resp
+
+
 def _render_page(*, title: str, heading: str, body_html: str, error: str | None = None) -> HTMLResponse:
     error_block = (
         f'<div class="err" role="alert">{html.escape(error)}</div>' if error else ""
@@ -993,11 +1016,14 @@ def mount_oauth_routes(application: FastAPI, provider: RallyOAuthProvider | None
             resp.status_code = 400
             return resp
 
-        return _render_email_form(
-            tx_id=auth_req.tx_id,
-            csrf_token=auth_req.csrf_token,
-            client_name=client_name,
-            redirect_host=redirect_host,
+        return _set_csrf_cookie(
+            _render_email_form(
+                tx_id=auth_req.tx_id,
+                csrf_token=auth_req.csrf_token,
+                client_name=client_name,
+                redirect_host=redirect_host,
+            ),
+            auth_req.csrf_token,
         )
 
     @application.post("/oauth/login/start", response_class=HTMLResponse)
@@ -1017,7 +1043,9 @@ def mount_oauth_routes(application: FastAPI, provider: RallyOAuthProvider | None
             resp.status_code = 400
             return resp
 
-        if not hmac.compare_digest(auth_req.csrf_token.encode(), csrf.encode()):
+        if not hmac.compare_digest(auth_req.csrf_token.encode(), csrf.encode()) or not _csrf_cookie_ok(
+            request, csrf
+        ):
             resp = _render_email_form(
                 tx_id=auth_req.tx_id,
                 csrf_token=auth_req.csrf_token,
@@ -1163,6 +1191,7 @@ def mount_oauth_routes(application: FastAPI, provider: RallyOAuthProvider | None
 
     @application.post("/oauth/login/verify", response_model=None)
     async def oauth_login_verify(
+        request: Request,
         tx: str = Form(...),
         challenge_id: str = Form(...),
         csrf: str = Form(...),
@@ -1178,7 +1207,9 @@ def mount_oauth_routes(application: FastAPI, provider: RallyOAuthProvider | None
             resp.status_code = 400
             return resp
 
-        if not hmac.compare_digest(auth_req.csrf_token.encode(), csrf.encode()):
+        if not hmac.compare_digest(auth_req.csrf_token.encode(), csrf.encode()) or not _csrf_cookie_ok(
+            request, csrf
+        ):
             resp = _render_email_form(
                 tx_id=auth_req.tx_id,
                 csrf_token=auth_req.csrf_token,
