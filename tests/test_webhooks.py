@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import hmac
 import json
@@ -35,6 +36,50 @@ def _verify_stripe_signature(secret: str, raw_body: bytes, sig_header: str) -> N
         hashlib.sha256,
     ).hexdigest()
     assert hmac.compare_digest(parts["v1"], expected), "HMAC signature mismatch!"
+
+
+@pytest.mark.asyncio
+async def test_drain_completed_task_before_discard_callback(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(webhooks, "_pending_tasks", set())
+
+    async def deliver() -> None:
+        return None
+
+    task = webhooks._track_task(deliver())
+    await asyncio.sleep(0)  # Delivery finished; its done callback can still be queued.
+    assert task.done()
+    await webhooks.drain_webhooks(timeout=0.25)
+    assert not webhooks._pending_tasks
+
+
+@pytest.mark.asyncio
+async def test_drain_includes_newly_scheduled_deliveries(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(webhooks, "_pending_tasks", set())
+    delivered = asyncio.Event()
+
+    async def child() -> None:
+        await asyncio.sleep(0.01)
+        delivered.set()
+
+    async def parent() -> None:
+        webhooks._track_task(child())
+
+    webhooks._track_task(parent())
+    await webhooks.drain_webhooks(timeout=1)
+    assert delivered.is_set()
+    assert not webhooks._pending_tasks
+
+
+@pytest.mark.asyncio
+async def test_drain_still_times_out_on_unfinished_work(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(webhooks, "_pending_tasks", set())
+    task = webhooks._track_task(asyncio.Event().wait())
+    try:
+        with pytest.raises(TimeoutError):
+            await webhooks.drain_webhooks(timeout=0.05)
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
 
 
 @pytest.mark.asyncio

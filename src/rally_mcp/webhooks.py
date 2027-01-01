@@ -241,6 +241,9 @@ async def drain_webhooks(timeout: float = 5.0) -> None:
             raise asyncio.TimeoutError("Timed out waiting for background webhook tasks to finish.")
         tasks = list(_pending_tasks)
         await asyncio.wait_for(asyncio.gather(*tasks, return_exceptions=True), timeout=remaining)
+        # An already-complete gather need not yield to the scheduled discard callbacks.
+        # Retire only this batch; deliveries spawned by it still need to drain.
+        _pending_tasks.difference_update(tasks)
 
 
 async def close_webhook_client() -> None:
