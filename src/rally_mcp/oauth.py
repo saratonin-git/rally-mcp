@@ -743,6 +743,15 @@ CSRF_COOKIE_NAME_HTTP = "rally_csrf"
 
 
 def _request_is_https(request: Request) -> bool:
+    # Behind the Cloudflare tunnel Traefik sets X-Forwarded-Proto: http on every
+    # request, including HTTPS visitors, so only Cloudflare's CF-Visitor header
+    # tells the original scheme. Fall back to X-Forwarded-Proto / the request
+    # scheme for direct access (for example the plain-HTTP Docker smoke test).
+    visitor = request.headers.get("cf-visitor", "").replace(" ", "").lower()
+    if '"scheme":"https"' in visitor:
+        return True
+    if '"scheme":"http"' in visitor:
+        return False
     forwarded = request.headers.get("x-forwarded-proto", "").split(",")[0].strip().lower()
     if forwarded:
         return forwarded == "https"
