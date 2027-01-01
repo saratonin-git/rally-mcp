@@ -9,7 +9,7 @@ import pytest
 
 from rally_mcp.app import create_app
 from rally_mcp.oauth import CSRF_COOKIE_NAME
-from test_oauth import _extract_input, _extract_otp, _register_client, _start_login, oauth_env  # noqa: F401
+from test_oauth import _extract_input, _extract_otp, _register_client, _reset_db_pool, _start_login, oauth_env  # noqa: F401
 
 
 def _cookie_header(resp: httpx.Response) -> str:
@@ -73,3 +73,41 @@ async def test_login_page_sets_csrf_cookie_and_forms_require_it(oauth_env) -> No
                 follow_redirects=False,
             )
             assert done.status_code == 302, done.text
+
+
+@pytest.mark.asyncio
+async def test_csrf_cookie_uses_host_prefix_behind_cloudflare_tunnel(oauth_env, _reset_db_pool) -> None:  # noqa: F811
+    """Traefik reports X-Forwarded-Proto: http behind the tunnel; CF-Visitor carries the real scheme."""
+    app = create_app()
+    async with app.router.lifespan_context(app):
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://rallymcp.com"
+        ) as client:
+            reg = await _register_client(client, client_name="csrf-tunnel-test")
+            tx, csrf, _ = await _start_login(client, reg["client_id"], "https://client.example.com/callback")
+            page = await client.get(
+                "/oauth/login",
+                params={"tx": tx},
+                headers={"X-Forwarded-Proto": "http", "CF-Visitor": '{"scheme":"https"}'},
+            )
+            header = _cookie_header(page).lower()
+            assert header, page.headers.get_list("set-cookie")
+            assert "httponly" in header and "secure" in header and "samesite=lax" in header and "path=/" in header
+
+            # The form POST arrives the same way; the matching __Host- cookie must be accepted.
+            client.cookies.set(CSRF_COOKIE_NAME, csrf, domain="rallymcp.com")
+            ok = await client.post(
+                "/oauth/login/start",
+                data={"tx": tx, "csrf": csrf, "email": "tunnel@example.test"},
+                headers={"X-Forwarded-Proto": "http", "CF-Visitor": '{"scheme":"https"}'},
+            )
+            assert ok.status_code == 200, ok.text
+
+            tx_plain, _, _ = await _start_login(client, reg["client_id"], "https://client.example.com/callback")
+            plain = await client.get(
+                "/oauth/login",
+                params={"tx": tx_plain},
+                headers={"X-Forwarded-Proto": "http"},
+            )
+            names = [v.split("=", 1)[0] for v in plain.headers.get_list("set-cookie")]
+            assert "rally_csrf" in names and CSRF_COOKIE_NAME not in names
