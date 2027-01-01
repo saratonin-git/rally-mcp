@@ -734,23 +734,38 @@ def _legal_links() -> str:
     return f'<p class="legal">{" &middot; ".join(items)}</p>' if items else ""
 
 
-# Double-submit CSRF cookie for the sign-in forms. __Host- requires Secure, Path=/ and no Domain,
-# so other hosts cannot set it. SameSite=Lax keeps it off cross-site POSTs.
+# Double-submit CSRF cookie for the sign-in forms. SameSite=Lax keeps it off cross-site POSTs.
+# Over HTTPS the __Host- prefix is used: it requires Secure, Path=/ and no Domain, so other
+# hosts cannot set it. Plain-HTTP local runs (for example the Docker smoke test) use a
+# non-Secure cookie, because browsers drop Secure cookies sent over HTTP.
 CSRF_COOKIE_NAME = "__Host-rally_csrf"
+CSRF_COOKIE_NAME_HTTP = "rally_csrf"
+
+
+def _request_is_https(request: Request) -> bool:
+    forwarded = request.headers.get("x-forwarded-proto", "").split(",")[0].strip().lower()
+    if forwarded:
+        return forwarded == "https"
+    return request.url.scheme == "https"
+
+
+def _csrf_cookie_name(request: Request) -> str:
+    return CSRF_COOKIE_NAME if _request_is_https(request) else CSRF_COOKIE_NAME_HTTP
 
 
 def _csrf_cookie_ok(request: Request, csrf: str) -> bool:
-    cookie = request.cookies.get(CSRF_COOKIE_NAME, "")
+    cookie = request.cookies.get(_csrf_cookie_name(request), "")
     return bool(cookie) and bool(csrf) and hmac.compare_digest(cookie.encode(), csrf.encode())
 
 
-def _set_csrf_cookie(resp: HTMLResponse, csrf_token: str) -> HTMLResponse:
+def _set_csrf_cookie(resp: HTMLResponse, csrf_token: str, request: Request) -> HTMLResponse:
+    https = _request_is_https(request)
     resp.set_cookie(
-        CSRF_COOKIE_NAME,
+        CSRF_COOKIE_NAME if https else CSRF_COOKIE_NAME_HTTP,
         csrf_token,
         max_age=max(60, int(settings.rally_oauth_login_tx_ttl_seconds)),
         path="/",
-        secure=True,
+        secure=https,
         httponly=True,
         samesite="lax",
     )
@@ -996,7 +1011,7 @@ def mount_oauth_routes(application: FastAPI, provider: RallyOAuthProvider | None
         application.router.routes.append(route)
 
     @application.get("/oauth/login", response_class=HTMLResponse)
-    async def oauth_login_page(tx: str = "") -> HTMLResponse:
+    async def oauth_login_page(request: Request, tx: str = "") -> HTMLResponse:
         if not tx:
             resp = _render_page(
                 title="Invalid request",
@@ -1024,6 +1039,7 @@ def mount_oauth_routes(application: FastAPI, provider: RallyOAuthProvider | None
                 redirect_host=redirect_host,
             ),
             auth_req.csrf_token,
+            request,
         )
 
     @application.post("/oauth/login/start", response_class=HTMLResponse)

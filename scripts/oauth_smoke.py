@@ -26,7 +26,8 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
-opener = urllib.request.build_opener(NoRedirect)
+# Keep the sign-in CSRF cookie between the login page and the form posts.
+opener = urllib.request.build_opener(NoRedirect, urllib.request.HTTPCookieProcessor())
 
 
 def send(url: str, data: bytes | None = None, expect: int = 200, **headers: str):
