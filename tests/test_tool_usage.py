@@ -98,7 +98,7 @@ async def test_tool_calls_increment_daily_counters_without_content() -> None:
                 headers={**MCP_HEADERS, "Authorization": f"Bearer {token}"},
             )
             health = await client.get("/health")
-            assert health.json()["version"] == "0.4.8"
+            assert health.json()["version"] == "0.4.9"
     await flush_tool_usage()
     rows = await _rows(tenant)
     by_tool = {r[1]: r for r in rows}
