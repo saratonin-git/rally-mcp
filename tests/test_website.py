@@ -49,7 +49,7 @@ async def test_separate_website_bundle(tmp_path, monkeypatch):
         assert (await client.post("/mcp")).status_code == 401
         assert (await client.post("/")).status_code == 401
         assert (await client.get("/unknown")).status_code == 404  # unknown public URLs return 404
-        assert (await client.get("/openapi.json")).status_code == 200
+        assert (await client.get("/openapi.json")).status_code == 401
 
         files["index.html"] = "<h1>Updated</h1>"
         write_bundle(bundle, files)
@@ -65,7 +65,7 @@ async def test_missing_website_does_not_break_mcp(tmp_path, monkeypatch):
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
         assert (await client.get("/")).status_code == 503
         assert (await client.post("/mcp")).status_code == 401
-        assert (await client.get("/openapi.json")).status_code == 200
+        assert (await client.get("/openapi.json")).status_code == 401
 
 
 async def test_directory_mode_streams_binary_with_ranges_and_404(tmp_path, monkeypatch):
