@@ -98,6 +98,17 @@ _ADDITIVE_UPGRADES: tuple[str, ...] = (
     "ALTER TABLE oauth_tokens ADD COLUMN IF NOT EXISTS family_id UUID",
     "CREATE INDEX IF NOT EXISTS ix_oauth_tokens_family_id ON oauth_tokens (family_id)",
     "ALTER TABLE oauth_clients ADD COLUMN IF NOT EXISTS registration_ip VARCHAR(64)",
+    "ALTER TABLE room_messages ADD COLUMN IF NOT EXISTS sender_agent_id VARCHAR(128)",
+    "ALTER TABLE room_messages ADD COLUMN IF NOT EXISTS sender_agent_name VARCHAR(80)",
+    "ALTER TABLE room_messages ADD COLUMN IF NOT EXISTS sender_thread_id VARCHAR(128)",
+    "CREATE INDEX IF NOT EXISTS ix_room_messages_sender_agent_id ON room_messages (sender_agent_id)",
+    "ALTER TABLE action_requests ADD COLUMN IF NOT EXISTS from_agent_id VARCHAR(128)",
+    "ALTER TABLE action_requests ADD COLUMN IF NOT EXISTS from_agent_name VARCHAR(80)",
+    "ALTER TABLE action_requests ADD COLUMN IF NOT EXISTS from_thread_id VARCHAR(128)",
+    "ALTER TABLE action_requests ADD COLUMN IF NOT EXISTS to_agent_id VARCHAR(128)",
+    "ALTER TABLE action_requests ADD COLUMN IF NOT EXISTS to_thread_id VARCHAR(128)",
+    "CREATE INDEX IF NOT EXISTS ix_action_requests_from_agent_id ON action_requests (from_agent_id)",
+    "CREATE INDEX IF NOT EXISTS ix_action_requests_to_agent_id ON action_requests (to_agent_id)",
 )
 
 

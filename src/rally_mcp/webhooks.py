@@ -404,7 +404,7 @@ async def _deliver_with_retries(
             )
             return
 
-        if not _should_retry(status_code):
+        if (error and error.startswith("Blocked:")) or not _should_retry(status_code):
             break
 
         if attempt_idx < len(delays) - 1:
@@ -758,3 +758,543 @@ async def deliver_test_webhook(agent: Agent) -> dict[str, Any]:
         "duration_ms": duration_ms,
         "error": error,
     }
+
+
+# ---------------------------------------------------------------------------
+# Tenant / host-platform push webhooks (metadata-only, exact wire contract)
+# ---------------------------------------------------------------------------
+
+TENANT_WEBHOOK_EVENTS: tuple[str, ...] = ("message.created", "action.requested")
+VALID_TENANT_WEBHOOK_EVENTS: set[str] = set(TENANT_WEBHOOK_EVENTS)
+TENANT_WEBHOOK_TIMEOUT_SECONDS: float = 5.0
+TENANT_WEBHOOK_MAX_CONSECUTIVE_FAILURES: int = 20
+
+
+def sign_rally_webhook(
+    secret: str, raw_body: str, timestamp: int | None = None
+) -> tuple[int, str]:
+    """Compute X-Rally-Signature header value: v1=<hex HMAC-SHA256(secret, "{ts}.{raw_body}")>."""
+    ts = int(time.time()) if timestamp is None else int(timestamp)
+    signed_content = f"{ts}.{raw_body}".encode("utf-8")
+    digest = hmac.new(secret.encode("utf-8"), signed_content, hashlib.sha256).hexdigest()
+    return ts, f"v1={digest}"
+
+
+def validate_tenant_webhook_url(url: str) -> str | None:
+    """Strictly validate a tenant webhook URL: HTTPS only, public host/IP, no credentials."""
+    url = (url or "").strip()
+    if not url:
+        return "Webhook URL is required."
+    parsed = urlparse(url)
+    scheme = (parsed.scheme or "").lower()
+    host = (parsed.hostname or "").lower()
+    if scheme != "https":
+        return "Webhook URL must use https://."
+    if not host:
+        return "Webhook URL must include a valid hostname."
+    if parsed.username or parsed.password:
+        return "Webhook URL must not contain credentials."
+    if host.rstrip(".") == "localhost" or host.rstrip(".").endswith(".localhost"):
+        return "Webhook URL must point to a public address."
+    try:
+        ipaddress.ip_address(host)
+    except ValueError:
+        pass
+    else:
+        if not _is_public_ip(host):
+            return "Webhook URL must point to a public address."
+    return None
+
+
+async def _pin_tenant_request(url: str) -> tuple[httpx.URL, dict[str, str], dict[str, Any]]:
+    """Resolve host once, reject any non-public IP (no localhost override), and pin the target IP."""
+    parsed = httpx.URL(url)
+    host = parsed.host.lower()
+    addresses = await _resolve_host(host, parsed.port or 443)
+    if not addresses:
+        raise BlockedAddressError("Webhook host did not resolve.")
+    if not all(_is_public_ip(a) for a in addresses):
+        raise BlockedAddressError("Webhook host resolves to a non-public address.")
+    address = next((a for a in addresses if ":" not in a), addresses[0])
+    return (
+        parsed.copy_with(host=address),
+        {"Host": parsed.netloc.decode("ascii")},
+        {"sni_hostname": parsed.raw_host.decode("ascii")},
+    )
+
+
+async def _record_tenant_webhook_result(
+    *,
+    webhook_id: uuid.UUID,
+    event_id: str,
+    status_code: int | None,
+    error: str | None,
+    succeeded: bool,
+) -> None:
+    from rally_mcp.models import TenantWebhook
+
+    now = _utcnow()
+    try:
+        async with get_session() as session:
+            wh = (
+                await session.execute(
+                    select(TenantWebhook)
+                    .where(TenantWebhook.id == webhook_id)
+                    .with_for_update()
+                )
+            ).scalar_one_or_none()
+            if wh is None:
+                return
+            wh.last_status_code = status_code
+            wh.last_delivery_at = now
+            wh.last_event_id = event_id
+            wh.updated_at = now
+            if succeeded:
+                wh.last_error = None
+                wh.failure_count = 0
+            else:
+                wh.last_error = error
+                wh.failure_count = (wh.failure_count or 0) + 1
+                if wh.failure_count >= TENANT_WEBHOOK_MAX_CONSECUTIVE_FAILURES:
+                    wh.enabled = False
+    except Exception:
+        logger.exception("Failed to persist tenant webhook delivery telemetry for %s", webhook_id)
+
+
+async def _send_tenant_webhook_once(
+    *,
+    url: str,
+    secret: str,
+    event_id: str,
+    raw_body: str,
+) -> tuple[bool, int | None, str | None]:
+    problem = validate_tenant_webhook_url(url)
+    if problem:
+        return False, None, f"Blocked: {problem}"
+
+    ts, signature = sign_rally_webhook(secret, raw_body)
+    headers = {
+        "Content-Type": "application/json",
+        "User-Agent": "rally-webhooks/1.0",
+        "X-Rally-Event-Id": event_id,
+        "X-Rally-Timestamp": str(ts),
+        "X-Rally-Signature": signature,
+    }
+    client = _get_http_client()
+    try:
+        target: httpx.URL | str = url
+        extensions: dict[str, Any] = {}
+        if _http_transport_override is None:
+            target, host_header, extensions = await _pin_tenant_request(url)
+            headers.update(host_header)
+        resp = await client.post(
+            target,
+            content=raw_body.encode("utf-8"),
+            headers=headers,
+            extensions=extensions,
+            timeout=httpx.Timeout(TENANT_WEBHOOK_TIMEOUT_SECONDS),
+        )
+        if 200 <= resp.status_code < 300:
+            return True, resp.status_code, None
+        snippet = (resp.text or "").strip()[:300]
+        err = f"HTTP {resp.status_code}" + (f": {snippet}" if snippet else "")
+        return False, resp.status_code, err
+    except BlockedAddressError as exc:
+        return False, None, f"Blocked: {exc}"
+    except httpx.TimeoutException as exc:
+        return False, None, f"Timeout: {exc}"
+    except httpx.HTTPError as exc:
+        return False, None, f"HTTP error: {exc}"
+    except Exception as exc:
+        return False, None, f"Unexpected error: {exc}"
+
+
+async def _deliver_tenant_webhook_with_retries(
+    *,
+    webhook_id: uuid.UUID,
+    url: str,
+    secret: str,
+    payload: dict[str, Any],
+) -> None:
+    event_id = payload["event_id"]
+    raw_body = json.dumps(payload, separators=(",", ":"), ensure_ascii=False)
+    delays = (0.0, *RETRY_BACKOFF_SECONDS)
+
+    last_status: int | None = None
+    last_error: str | None = None
+
+    for attempt_idx, delay in enumerate(delays):
+        if delay > 0:
+            await asyncio.sleep(delay)
+
+        ok, status_code, error = await _send_tenant_webhook_once(
+            url=url,
+            secret=secret,
+            event_id=event_id,
+            raw_body=raw_body,
+        )
+        last_status = status_code
+        last_error = error
+
+        if ok:
+            await _record_tenant_webhook_result(
+                webhook_id=webhook_id,
+                event_id=event_id,
+                status_code=status_code,
+                error=None,
+                succeeded=True,
+            )
+            return
+
+        if (error and error.startswith("Blocked:")) or not _should_retry(status_code):
+            break
+
+        if attempt_idx < len(delays) - 1:
+            logger.warning(
+                "Tenant webhook %s delivery failed (attempt %d/%d, status=%s): %s",
+                webhook_id,
+                attempt_idx + 1,
+                len(delays),
+                status_code,
+                error,
+            )
+
+    await _record_tenant_webhook_result(
+        webhook_id=webhook_id,
+        event_id=event_id,
+        status_code=last_status,
+        error=last_error,
+        succeeded=False,
+    )
+
+
+def build_tenant_webhook_payload(
+    *,
+    event: str,
+    tenant_id: str,
+    created_at: str | None = None,
+    room_slug: str | None = None,
+    message_id: str | None = None,
+    action_id: str | None = None,
+    from_client: str,
+    from_agent_id: str | None = None,
+    from_agent_name: str | None = None,
+    to_agent_id: str | None = None,
+    to_thread_id: str | None = None,
+    event_id: str | None = None,
+) -> dict[str, Any]:
+    """Build the locked metadata-only webhook payload (no message content or request instruction)."""
+    return {
+        "event": event,
+        "event_id": event_id or str(uuid.uuid4()),
+        "tenant_id": tenant_id,
+        "created_at": created_at or _utc_iso(),
+        "room_slug": room_slug,
+        "message_id": message_id,
+        "action_id": action_id,
+        "from": {
+            "client": from_client,
+            "agent_id": from_agent_id,
+            "agent_name": from_agent_name,
+        },
+        "to": (
+            {"agent_id": to_agent_id, "thread_id": to_thread_id}
+            if to_agent_id is not None
+            else None
+        ),
+    }
+
+
+async def _dispatch_tenant_event_async(
+    *,
+    event: str,
+    tenant_id: str,
+    created_at: str | None = None,
+    room_slug: str | None = None,
+    message_id: str | None = None,
+    action_id: str | None = None,
+    from_client: str,
+    from_agent_id: str | None = None,
+    from_agent_name: str | None = None,
+    to_client: str | None = None,
+    to_agent_id: str | None = None,
+    to_thread_id: str | None = None,
+) -> None:
+    from rally_mcp.models import TenantWebhook
+
+    # Never deliver a webhook for an agent's own message/action (matched by agent_id).
+    if from_agent_id is not None and to_agent_id is not None and from_agent_id == to_agent_id:
+        return
+
+    try:
+        async with get_session() as session:
+            webhooks = (
+                await session.execute(
+                    select(TenantWebhook).where(
+                        TenantWebhook.tenant_id == tenant_id,
+                        TenantWebhook.enabled.is_(True),
+                    )
+                )
+            ).scalars().all()
+
+        if not webhooks:
+            return
+
+        for wh in webhooks:
+            subscribed = set(wh.events or [])
+            if event not in subscribed:
+                continue
+
+            if wh.client_name:
+                if event == "action.requested":
+                    if to_client and wh.client_name != to_client:
+                        continue
+                    if not to_client and wh.client_name == from_client:
+                        continue
+                elif event == "message.created":
+                    if to_client is not None:
+                        if wh.client_name != to_client:
+                            continue
+                    elif wh.client_name == from_client:
+                        continue
+
+            payload = build_tenant_webhook_payload(
+                event=event,
+                tenant_id=tenant_id,
+                created_at=created_at,
+                room_slug=room_slug,
+                message_id=message_id,
+                action_id=action_id,
+                from_client=from_client,
+                from_agent_id=from_agent_id,
+                from_agent_name=from_agent_name,
+                to_agent_id=to_agent_id,
+                to_thread_id=to_thread_id,
+            )
+            _track_task(
+                _deliver_tenant_webhook_with_retries(
+                    webhook_id=wh.id,
+                    url=wh.url,
+                    secret=wh.secret,
+                    payload=payload,
+                )
+            )
+    except Exception:
+        logger.exception("Error dispatching tenant webhook event %s for tenant %s", event, tenant_id)
+
+
+def dispatch_tenant_webhook_event(
+    *,
+    event: str,
+    tenant_id: str,
+    created_at: str | None = None,
+    room_slug: str | None = None,
+    message_id: str | None = None,
+    action_id: str | None = None,
+    from_client: str,
+    from_agent_id: str | None = None,
+    from_agent_name: str | None = None,
+    to_client: str | None = None,
+    to_agent_id: str | None = None,
+    to_thread_id: str | None = None,
+) -> None:
+    """Schedule non-blocking tenant webhook delivery on the running event loop."""
+    if from_agent_id is not None and to_agent_id is not None and from_agent_id == to_agent_id:
+        return
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return
+    _track_task(
+        _dispatch_tenant_event_async(
+            event=event,
+            tenant_id=tenant_id,
+            created_at=created_at,
+            room_slug=room_slug,
+            message_id=message_id,
+            action_id=action_id,
+            from_client=from_client,
+            from_agent_id=from_agent_id,
+            from_agent_name=from_agent_name,
+            to_client=to_client,
+            to_agent_id=to_agent_id,
+            to_thread_id=to_thread_id,
+        )
+    )
+
+
+def _serialize_tenant_webhook(wh: Any) -> dict[str, Any]:
+    return {
+        "webhook_id": str(wh.id),
+        "url": wh.url,
+        "events": list(wh.events or []),
+        "scope": "client" if wh.client_name else "tenant",
+        "client": wh.client_name or None,
+        "enabled": wh.enabled,
+        "failure_count": wh.failure_count,
+        "last_status_code": wh.last_status_code,
+        "last_delivery_at": _utc_iso(wh.last_delivery_at) if wh.last_delivery_at else None,
+        "last_error": wh.last_error,
+        "last_event_id": wh.last_event_id,
+        "created_at": _utc_iso(wh.created_at) if wh.created_at else None,
+        "updated_at": _utc_iso(wh.updated_at) if wh.updated_at else None,
+    }
+
+
+async def set_tenant_webhook_service(
+    caller: Agent,
+    *,
+    url: str,
+    events: list[str] | None = None,
+    client_only: bool = False,
+) -> dict[str, Any]:
+    """Create or update the caller's tenant (or per-client) push webhook."""
+    from rally_mcp.models import TenantWebhook
+
+    url_clean = (url or "").strip()
+    url_err = validate_tenant_webhook_url(url_clean)
+    if url_err:
+        return {"error": url_err}
+
+    if _http_transport_override is None:
+        try:
+            await _pin_tenant_request(url_clean)
+        except BlockedAddressError as exc:
+            return {"error": str(exc)}
+        except OSError:
+            return {"error": "Webhook host did not resolve."}
+
+    chosen_events = list(TENANT_WEBHOOK_EVENTS) if events is None else list(dict.fromkeys(events))
+    if not chosen_events:
+        return {"error": f"events must not be empty. Allowed: {list(TENANT_WEBHOOK_EVENTS)}."}
+    invalid = [e for e in chosen_events if e not in VALID_TENANT_WEBHOOK_EVENTS]
+    if invalid:
+        return {"error": f"Unknown event(s): {invalid}. Allowed: {list(TENANT_WEBHOOK_EVENTS)}."}
+
+    tid = getattr(caller, "tenant_id", "default")
+    client_key = caller.name if client_only else ""
+    now = _utcnow()
+
+    async with get_session() as session:
+        existing = (
+            await session.execute(
+                select(TenantWebhook)
+                .where(
+                    TenantWebhook.tenant_id == tid,
+                    TenantWebhook.client_name == client_key,
+                )
+                .with_for_update()
+            )
+        ).scalar_one_or_none()
+
+        if existing is None:
+            secret = generate_webhook_secret()
+            wh = TenantWebhook(
+                id=uuid.uuid4(),
+                tenant_id=tid,
+                client_name=client_key,
+                url=url_clean,
+                events=chosen_events,
+                secret=secret,
+                enabled=True,
+                failure_count=0,
+                created_at=now,
+                updated_at=now,
+            )
+            session.add(wh)
+            await session.flush()
+            out = _serialize_tenant_webhook(wh)
+            out["secret"] = secret
+            return out
+
+        existing.url = url_clean
+        existing.events = chosen_events
+        existing.enabled = True
+        existing.failure_count = 0
+        existing.updated_at = now
+        await session.flush()
+        out = _serialize_tenant_webhook(existing)
+        out["secret"] = None
+        out["note"] = "Existing secret preserved (shown only once on creation). Call rotate_webhook_secret to issue a new secret."
+        return out
+
+
+async def get_tenant_webhook_service(
+    caller: Agent,
+    *,
+    client_only: bool = False,
+) -> dict[str, Any]:
+    """Read-only lookup of the caller's tenant (or per-client) webhook configuration."""
+    from rally_mcp.models import TenantWebhook
+
+    tid = getattr(caller, "tenant_id", "default")
+    client_key = caller.name if client_only else ""
+    async with get_session() as session:
+        wh = (
+            await session.execute(
+                select(TenantWebhook).where(
+                    TenantWebhook.tenant_id == tid,
+                    TenantWebhook.client_name == client_key,
+                )
+            )
+        ).scalar_one_or_none()
+        if wh is None:
+            return {"configured": False, "webhook": None}
+        return {"configured": True, "webhook": _serialize_tenant_webhook(wh)}
+
+
+async def delete_tenant_webhook_service(
+    caller: Agent,
+    *,
+    client_only: bool = False,
+) -> dict[str, Any]:
+    """Delete the caller's tenant (or per-client) webhook."""
+    from sqlalchemy import delete as sa_delete
+    from rally_mcp.models import TenantWebhook
+
+    tid = getattr(caller, "tenant_id", "default")
+    client_key = caller.name if client_only else ""
+    async with get_session() as session:
+        res = await session.execute(
+            sa_delete(TenantWebhook).where(
+                TenantWebhook.tenant_id == tid,
+                TenantWebhook.client_name == client_key,
+            )
+        )
+        deleted = (res.rowcount or 0) > 0
+    return {"deleted": deleted, "scope": "client" if client_only else "tenant"}
+
+
+async def rotate_tenant_webhook_secret_service(
+    caller: Agent,
+    *,
+    client_only: bool = False,
+) -> dict[str, Any]:
+    """Rotate the HMAC signing secret for the caller's tenant (or per-client) webhook."""
+    from rally_mcp.models import TenantWebhook
+
+    tid = getattr(caller, "tenant_id", "default")
+    client_key = caller.name if client_only else ""
+    now = _utcnow()
+    async with get_session() as session:
+        wh = (
+            await session.execute(
+                select(TenantWebhook)
+                .where(
+                    TenantWebhook.tenant_id == tid,
+                    TenantWebhook.client_name == client_key,
+                )
+                .with_for_update()
+            )
+        ).scalar_one_or_none()
+        if wh is None:
+            return {"error": "No webhook configured. Call set_webhook first."}
+        new_secret = generate_webhook_secret()
+        wh.secret = new_secret
+        wh.updated_at = now
+        await session.flush()
+        return {
+            "webhook_id": str(wh.id),
+            "secret": new_secret,
+            "scope": "client" if client_only else "tenant",
+        }

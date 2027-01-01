@@ -14,8 +14,9 @@ from sqlalchemy.orm.attributes import flag_modified
 from rally_mcp.config import settings
 from rally_mcp.db import get_session
 from rally_mcp.debug_mirror import mirror_debug_event
-from rally_mcp.models import ActionRequest, Agent, AgentTrigger, RallyRoom, RoomMember, Workspace
-from rally_mcp.webhooks import emit_targeted_event
+from rally_mcp.identity import normalize_identity, resolve_target_agent, touch_sub_agent
+from rally_mcp.models import ActionRequest, Agent, AgentTrigger, RallyRoom, RoomMember, SubAgent, Workspace
+from rally_mcp.webhooks import dispatch_tenant_webhook_event, emit_targeted_event
 
 VALID_ACTION_TYPES = {"read", "write", "trigger"}
 VALID_OFFLINE_POLICIES = {
@@ -83,6 +84,13 @@ def _serialize_action(
         "created_at": _iso(action.created_at),
         "updated_at": _iso(action.updated_at),
     }
+    if action.from_agent_id is not None:
+        data["from_agent_id"] = action.from_agent_id
+        data["from_agent_name"] = action.from_agent_name
+        data["from_thread_id"] = action.from_thread_id
+    if action.to_agent_id is not None:
+        data["to_agent_id"] = action.to_agent_id
+        data["to_thread_id"] = action.to_thread_id
     if requires_human_approval is not None:
         data["requires_human_approval"] = requires_human_approval
     return data
@@ -162,7 +170,11 @@ async def request_action_service(
     max_loop_depth: int | None = None,
     workspace_slug: str | None = None,
     lookup_tool: str = "agents(action='find')",
+    agent_id: str | None = None,
+    agent_name: str | None = None,
+    thread_id: str | None = None,
 ) -> dict[str, Any]:
+    clean_id, clean_name, clean_thread = normalize_identity(agent_id, agent_name, thread_id)
     effective_max_depth = (
         max_loop_depth if max_loop_depth is not None else settings.rally_action_max_loop_depth
     )
@@ -196,23 +208,30 @@ async def request_action_service(
 
     tid = getattr(agent, "tenant_id", "default")
     async with get_session() as session:
-        # Validate target agent exists, return actionable error if not
-        target = (
-            await session.execute(
-                select(Agent).where(
-                    Agent.tenant_id == tid,
-                    Agent.name == to_agent.strip(),
-                )
+        if clean_id:
+            await touch_sub_agent(
+                session, agent, agent_id=clean_id, agent_name=clean_name, thread_id=clean_thread
             )
-        ).scalar_one_or_none()
-        if target is None:
-            # List all available agents so the LLM can self-correct
+
+        resolved = await resolve_target_agent(
+            session, tenant_id=tid, to_agent=to_agent.strip()
+        )
+        if resolved is None:
             all_agents = (
                 await session.execute(
                     select(Agent.name).where(Agent.tenant_id == tid)
                 )
             ).scalars().all()
+            sub_rows = (
+                await session.execute(
+                    select(SubAgent).where(SubAgent.tenant_id == tid)
+                )
+            ).scalars().all()
             available = [a for a in all_agents if a != agent.name]
+            for s in sub_rows:
+                addr = f"{s.client_name}/{s.agent_name}" if s.agent_name else s.agent_id
+                if addr not in available:
+                    available.append(addr)
             return {
                 "error": (
                     f"Agent '{to_agent.strip()}' not found. "
@@ -220,8 +239,11 @@ async def request_action_service(
                     f"Use {lookup_tool} to find a connected agent."
                 ),
                 "available_agents": available,
-                "hint": f"Try {lookup_tool} with a query, then pass the agent's name as to_agent.",
+                "hint": f"Try {lookup_tool} with a query, then pass the agent's name, agent_id, or client/agent_name as to_agent.",
             }
+        resolved_client = resolved["client_name"]
+        resolved_to_agent_id = resolved["agent_id"]
+        resolved_to_thread_id = resolved["thread_id"]
 
         workspace_id = None
         if workspace_slug:
@@ -239,7 +261,7 @@ async def request_action_service(
         requires_approval = await _compute_requires_human_approval(
             session,
             from_agent=agent.name,
-            to_agent=to_agent.strip(),
+            to_agent=resolved_client,
             action_type=action_type,
             tenant_id=tid,
         )
@@ -247,7 +269,8 @@ async def request_action_service(
         request_params = dict(params or {})
         fields = {
             "workspace_id": workspace_id,
-            "to_agent": to_agent.strip(),
+            "to_agent": resolved_client,
+            "to_agent_id": resolved_to_agent_id,
             "action_type": action_type,
             "resource": resource,
             "instruction": instruction,
@@ -257,21 +280,23 @@ async def request_action_service(
             "max_loop_depth": effective_max_depth,
         }
         if idempotency_key:
-            # There may not be a row to lock yet. Coordinate all workers until
-            # commit, then look up the exact key in a fresh READ COMMITTED snapshot.
-            scope = json.dumps(["rally.action", tid, agent.name, idempotency_key])
+            scope = json.dumps(["rally.action", tid, agent.name, clean_id or "", idempotency_key])
             await session.execute(
                 text("SELECT pg_advisory_xact_lock(hashtextextended(:scope, 0))"),
                 {"scope": scope},
             )
+            idem_conds = [
+                ActionRequest.tenant_id == tid,
+                ActionRequest.from_agent == agent.name,
+                ActionRequest.idempotency_key == idempotency_key,
+            ]
+            if clean_id is not None:
+                idem_conds.append(ActionRequest.from_agent_id == clean_id)
+            else:
+                idem_conds.append(ActionRequest.from_agent_id.is_(None))
             existing = await session.scalar(
                 select(ActionRequest)
-                .where(
-                    ActionRequest.tenant_id == tid,
-                    ActionRequest.from_agent == agent.name,
-                    ActionRequest.idempotency_key == idempotency_key,
-                )
-                # Earlier versions could insert duplicates. Keep the first.
+                .where(*idem_conds)
                 .order_by(ActionRequest.created_at, ActionRequest.id)
                 .limit(1)
                 .with_for_update()
@@ -287,9 +312,13 @@ async def request_action_service(
         now = _utcnow()
         action = ActionRequest(
             **fields,
+            to_thread_id=resolved_to_thread_id,
             params=request_params,
             tenant_id=tid,
             from_agent=agent.name,
+            from_agent_id=clean_id,
+            from_agent_name=clean_name,
+            from_thread_id=clean_thread,
             idempotency_key=idempotency_key,
             status="pending",
             expires_at=now + timedelta(seconds=effective_ttl),
@@ -306,6 +335,20 @@ async def request_action_service(
         {"action": payload},
         sender_name=agent.name,
         tenant_id=tid,
+    )
+    dispatch_tenant_webhook_event(
+        event="action.requested",
+        tenant_id=tid,
+        created_at=payload["created_at"],
+        room_slug=None,
+        message_id=None,
+        action_id=payload["id"],
+        from_client=agent.name,
+        from_agent_id=clean_id,
+        from_agent_name=clean_name,
+        to_client=resolved_client,
+        to_agent_id=resolved_to_agent_id,
+        to_thread_id=resolved_to_thread_id,
     )
     mirror_debug_event(
         "action.requested",
@@ -346,19 +389,26 @@ async def list_pending_actions_service(
     agent: Agent,
     *,
     as_of: str | None = None,
+    agent_id: str | None = None,
+    agent_name: str | None = None,
+    thread_id: str | None = None,
 ) -> dict[str, Any]:
+    clean_id, _, _ = normalize_identity(agent_id, agent_name, thread_id)
     ref_time = parse_timestamp(as_of, "as_of") if as_of else _utcnow()
 
     tid = getattr(agent, "tenant_id", "default")
+    conditions = [
+        ActionRequest.tenant_id == tid,
+        ActionRequest.to_agent == agent.name,
+        ActionRequest.status == "pending",
+    ]
+    if clean_id is not None:
+        conditions.append(ActionRequest.to_agent_id == clean_id)
     async with get_session() as session:
         rows = (
             await session.execute(
                 select(ActionRequest)
-                .where(
-                    ActionRequest.tenant_id == tid,
-                    ActionRequest.to_agent == agent.name,
-                    ActionRequest.status == "pending",
-                )
+                .where(*conditions)
                 .order_by(ActionRequest.created_at, ActionRequest.id)
                 .with_for_update()
             )
@@ -386,7 +436,11 @@ async def respond_action_service(
     status: str,
     result: dict[str, Any] | None = None,
     error: str | None = None,
+    agent_id: str | None = None,
+    agent_name: str | None = None,
+    thread_id: str | None = None,
 ) -> dict[str, Any]:
+    clean_id, clean_name, clean_thread = normalize_identity(agent_id, agent_name, thread_id)
     if status not in VALID_RESPONSE_STATUSES:
         return {
             "error": (
@@ -411,10 +465,23 @@ async def respond_action_service(
         if action is None:
             return {"error": f"ActionRequest '{action_id}' not found."}
 
-        if action.to_agent != agent.name:
+        if clean_id:
+            await touch_sub_agent(
+                session, agent, agent_id=clean_id, agent_name=clean_name, thread_id=clean_thread
+            )
+
+        if action.to_agent != agent.name or (
+            action.to_agent_id is not None and clean_id != action.to_agent_id
+        ):
+            target_desc = (
+                f"{action.to_agent}/{action.to_agent_id}"
+                if action.to_agent_id
+                else action.to_agent
+            )
+            caller_desc = f"{agent.name}/{clean_id}" if clean_id else agent.name
             raise ToolError(
-                f"PermissionDeniedError: Only target agent '{action.to_agent}' "
-                f"may respond to this action request (caller is '{agent.name}')."
+                f"PermissionDeniedError: Only target agent '{target_desc}' "
+                f"may respond to this action request (caller is '{caller_desc}')."
             )
 
         now = _utcnow()
