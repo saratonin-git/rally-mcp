@@ -42,7 +42,7 @@ These are application defaults. Set variables in the environment or `.env` when 
 
 | Variable | Default | Purpose |
 |---|---|---|
-| `RALLY_MAILER_BACKEND` | `console` | `console`, `smtp`, `http` or `resend` |
+| `RALLY_MAILER_BACKEND` | `console` | `console`, `smtp`, `http` or `resend` (`lab_mailer` is an alias of `http`) |
 | `RALLY_MAIL_FROM` | empty | Sender; required except for `console` |
 | `RALLY_SMTP_HOST` | empty | SMTP server |
 | `RALLY_SMTP_PORT` | `587` | SMTP port |
@@ -54,6 +54,9 @@ These are application defaults. Set variables in the environment or `.env` when 
 | `RESEND_API_KEY` | empty | Resend API key |
 | `RALLY_MAILER_TIMEOUT` | `10.0` | Mail timeout in seconds |
 | `RALLY_OAUTH_ALLOW_CONSOLE_MAILER` | `false` | Allow `console` on a public URL; codes are not printed |
+| `RALLY_MAIL_FALLBACK_BACKEND` | empty | Used only with `resend`. `http` (`lab_mailer`) or `smtp`. When Resend fails, including quota and rate-limit errors, the email is sent through this backend instead |
+| `RALLY_MAIL_FALLBACK_FROM` | empty | Sender for fallback email |
+| `RALLY_RESEND_FORCE_FAIL` | `false` | Testing only: make Resend attempts fail so the fallback can be checked |
 
 ## Sign-in page links
 
@@ -67,7 +70,7 @@ These are application defaults. Set variables in the environment or `.env` when 
 
 | Variable | Default | Purpose |
 |---|---|---|
-| `RALLY_OAUTH_GLOBAL_EMAIL_HOURLY_LIMIT` | `20` | Sign-in emails per hour, whole server |
+| `RALLY_OAUTH_GLOBAL_EMAIL_HOURLY_LIMIT` | `0` | Sign-in emails per hour, whole server; 0 is unlimited |
 | `RALLY_OAUTH_MAX_SIGNUPS` | `0` | Maximum accounts; 0 is unlimited |
 | `RALLY_OAUTH_MAX_CLIENTS` | `5000` | Maximum registered OAuth clients |
 | `RALLY_OAUTH_REGISTER_IP_HOURLY_LIMIT` | `30` | Client registrations per address per hour; 0 is unlimited |
@@ -75,7 +78,9 @@ These are application defaults. Set variables in the environment or `.env` when 
 | `RALLY_OAUTH_MAX_ROOM_MESSAGES_PER_TENANT` | `20000` | Stored room messages per workspace, including expired ones; 0 is unlimited |
 | `RALLY_OAUTH_UNUSED_CLIENT_TTL_SECONDS` | `86400` | Time before unused clients are removed |
 
-The default of 20 sign-in emails per hour is deliberately low. Raise it to fit your provider's quota before inviting many people.
+There is no server-wide sign-in email cap by default. Abuse is limited per email address and per client address. Set a server-wide cap only if you need one.
+
+Each fallback is logged at error level with the marker `RALLY_MAIL_FALLBACK`, the reason and a masked recipient. The code is never logged. If the fallback also fails, the sign-in page shows that the email could not be delivered.
 
 The `http` mail backend posts JSON with `from`, `to` (a list), `subject` and `text`, and an `Authorization: Bearer` header.
 

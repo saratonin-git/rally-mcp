@@ -20,6 +20,7 @@ from rally_mcp.mcp_oauth_server import oauth_mcp
 from rally_mcp.mcp_server import mcp
 from rally_mcp.oauth import get_protected_resource_metadata_url, mount_oauth_routes
 from rally_mcp.rooms import start_room_listener, stop_room_listener
+from rally_mcp.tool_usage import ToolUsageMiddleware
 from rally_mcp.webhooks import close_webhook_client
 from rally_mcp.website import WebsiteMiddleware, serve_core
 
@@ -69,6 +70,16 @@ def _unauthorized_headers() -> dict[str, str]:
         return {}
     metadata_url = get_protected_resource_metadata_url()
     return {"WWW-Authenticate": f'Bearer resource_metadata="{metadata_url}"'}
+
+
+def _usage_identity() -> tuple[str, str]:
+    """Tenant and client name for usage counters, from the authenticated caller."""
+    agent = current_agent_var.get()
+    if agent is None:
+        return "default", "unknown"
+    if agent.auth_method == "oauth":
+        return agent.tenant_id or "default", agent.oauth_client_name or "oauth"
+    return agent.tenant_id or "default", agent.platform or "mcp"
 
 
 class DualAuthMCPApp:
@@ -131,7 +142,7 @@ class DualAuthMCPApp:
         ctx_token = current_agent_var.set(agent)
         sid_token = current_session_id_var.set(mcp_sid)
         try:
-            await target_app(rewritten_scope, receive, send)
+            await ToolUsageMiddleware(target_app, _usage_identity)(rewritten_scope, receive, send)
         finally:
             current_session_id_var.reset(sid_token)
             current_agent_var.reset(ctx_token)

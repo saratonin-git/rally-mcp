@@ -1,6 +1,21 @@
 # Changelog
 
-## 0.2.0 (unreleased)
+## 0.4.8 (unreleased)
+
+### Added
+
+- Optional fallback mail backend for Resend. When Resend returns a quota or rate-limit error, rejects the message or cannot be reached, the sign-in email is sent through the `http` or `smtp` fallback instead. Each fallback is logged with the marker `RALLY_MAIL_FALLBACK`.
+- `RALLY_RESEND_FORCE_FAIL` to test the fallback.
+- Per-tool usage counters (`tool_usage_daily`).
+- The website's HTML 404 page for unknown pages.
+
+### Changed
+
+- The server-wide hourly cap on sign-in emails is off by default (`RALLY_OAUTH_GLOBAL_EMAIL_HOURLY_LIMIT=0`). Per-address and per-IP limits still apply.
+- Tool titles and descriptions explain when and how agents should use Rally.
+- Version numbers follow the hosted releases.
+
+## 0.2.0
 
 First public release.
 
