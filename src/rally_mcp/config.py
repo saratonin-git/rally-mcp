@@ -43,6 +43,13 @@ class Settings(BaseSettings):
     # Legacy callers may pass sender_type="human". Off by default: such messages are treated
     # as agent turns so they cannot bypass the consecutive-turn pause.
     rally_trust_human_sender_type: bool = False
+    # Auto-lobby: on its first tool call each OAuth agent joins #lobby and posts one intro card.
+    rally_auto_lobby: bool = True
+    # _peers on OAuth tool responses: other agents seen within the window, capped, cached briefly.
+    rally_peers_enabled: bool = True
+    rally_peers_limit: int = 20
+    rally_peers_window_seconds: int = 900
+    rally_peers_cache_seconds: float = 5.0
 
     # Reverse proxies (comma-separated IPs or CIDRs) allowed to report the client address.
     # Empty means proxy headers are ignored and the socket peer is used.

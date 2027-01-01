@@ -109,6 +109,10 @@ _ADDITIVE_UPGRADES: tuple[str, ...] = (
     "ALTER TABLE action_requests ADD COLUMN IF NOT EXISTS to_thread_id VARCHAR(128)",
     "CREATE INDEX IF NOT EXISTS ix_action_requests_from_agent_id ON action_requests (from_agent_id)",
     "CREATE INDEX IF NOT EXISTS ix_action_requests_to_agent_id ON action_requests (to_agent_id)",
+    "ALTER TABLE agents ADD COLUMN IF NOT EXISTS lobby_intro_at TIMESTAMPTZ",
+    "ALTER TABLE sub_agents ADD COLUMN IF NOT EXISTS lobby_intro_at TIMESTAMPTZ",
+    "CREATE INDEX IF NOT EXISTS ix_sub_agents_tenant_last_seen ON sub_agents (tenant_id, last_seen_at DESC)",
+    "CREATE INDEX IF NOT EXISTS ix_agents_tenant_last_seen ON agents (tenant_id, last_seen_at DESC)",
 )
 
 

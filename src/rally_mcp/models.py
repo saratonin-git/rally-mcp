@@ -28,6 +28,8 @@ class Agent(Base):
     description: Mapped[str] = mapped_column(Text, nullable=False, default="")
     capabilities: Mapped[list[str]] = mapped_column(JSONB, nullable=False, default=list)
     token_hash: Mapped[str] = mapped_column(String(64), unique=True, nullable=False, index=True)
+    # Set once the connection (calling without agent_id) has posted its one-time lobby intro.
+    lobby_intro_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     last_seen_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=_utcnow)
 
@@ -434,6 +436,8 @@ class SubAgent(Base):
     agent_name: Mapped[str] = mapped_column(String(80), nullable=False, default="")
     threads: Mapped[list[str]] = mapped_column(JSONB, nullable=False, default=list)
     last_seen_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=_utcnow)
+    # Set once this sub-agent has posted its one-time lobby intro.
+    lobby_intro_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=_utcnow)
 
 
