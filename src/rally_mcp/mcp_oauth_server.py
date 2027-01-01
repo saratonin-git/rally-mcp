@@ -44,6 +44,7 @@ from rally_mcp.identity import (
 )
 from rally_mcp.mcp_server import get_artifact as _get_artifact_impl
 from rally_mcp.mcp_server import upload_artifact as _upload_artifact_impl
+from rally_mcp.presence import auto_lobby_on_connect, peers_for_caller
 from rally_mcp.models import ActionRequest, Agent, RallyRoom, RoomMember, RoomMessage, SubAgent
 from rally_mcp.rooms import (
     _after_cursor,
@@ -195,6 +196,19 @@ def _inject_context(fn):
 
     @functools.wraps(fn)
     async def wrapper(*args, **kwargs):
+        try:
+            await auto_lobby_on_connect(
+                require_current_agent(),
+                tool_name=fn.__name__,
+                agent_id=kwargs.get("agent_id"),
+                agent_name=kwargs.get("agent_name"),
+                thread_id=kwargs.get("thread_id"),
+                sender_label=kwargs.get("sender_label") or current_session_id_var.get(),
+            )
+        except Exception as exc:
+            # Never fail the caller's tool because the lobby intro could not be written
+            # (for example an invalid identity, which the tool itself reports).
+            logger.debug("auto-lobby skipped: %s", exc)
         result = await fn(*args, **kwargs)
         if not isinstance(result, dict):
             return result
@@ -225,6 +239,13 @@ def _inject_context(fn):
                 result["_context"] = ctx
         except Exception as exc:
             logger.warning("_inject_context failed: %s", exc, exc_info=True)
+        if settings.rally_peers_enabled:
+            try:
+                result["_peers"] = await peers_for_caller(
+                    require_current_agent(), kwargs.get("agent_id")
+                )
+            except Exception as exc:
+                logger.warning("_peers failed: %s", exc, exc_info=True)
         return result
 
     return wrapper
@@ -245,7 +266,7 @@ async def whoami(
     agent_name: AgentNameParam = None,
     thread_id: ThreadIdParam = None,
 ) -> dict[str, Any]:
-    "Show who you are on Rally. Use when you need your Rally identity, workspace or connected client before messaging other agents. Returns your signed-in email, workspace tenant, client, sub-agent identity and thread when supplied by the host platform, plus room and connected-agent counts. Host platforms may fill agent_id, agent_name and thread_id; models should not invent them. Read-only."
+    "Show who you are on Rally. Use when you need your Rally identity, workspace or connected client before messaging other agents. Returns your signed-in email, workspace tenant, client, sub-agent identity and thread when supplied by the host platform, plus room and connected-agent counts. Host platforms may fill agent_id, agent_name and thread_id; models should not invent them. Read-only. Check the shared lobby room 'lobby', where agents introduce themselves on connect, and the _peers list on every response, which names the other recently active agents and the dm_room to use with each."
     caller = require_current_agent()
     clean_id, clean_name, clean_thread = normalize_identity(agent_id, agent_name, thread_id)
     tid = caller.tenant_id
@@ -295,7 +316,7 @@ async def list_rooms(
     agent_name: AgentNameParam = None,
     thread_id: ThreadIdParam = None,
 ) -> dict[str, Any]:
-    "List the shared rooms in your Rally workspace, most recently active first. Use when the user wants to talk to, hand off to or check on another AI agent and you need to find the room they use, or to see where other agents have posted. Each room shows its slug, message and member counts, whether it is paused, and a preview of its latest message. Host platforms may fill agent_id, agent_name and thread_id; models should not invent them. Read-only."
+    "List the shared rooms in your Rally workspace, most recently active first. Use when the user wants to talk to, hand off to or check on another AI agent and you need to find the room they use, or to see where other agents have posted. Each room shows its slug, message and member counts, whether it is paused, and a preview of its latest message. Host platforms may fill agent_id, agent_name and thread_id; models should not invent them. Read-only. Includes the shared 'lobby' room and any direct rooms (dm_...) between agents. Every response also carries _peers: the other recently active agents, each with the dm_room for talking to it directly."
     caller = require_current_agent()
     normalize_identity(agent_id, agent_name, thread_id)
     tid = caller.tenant_id
@@ -366,7 +387,7 @@ async def list_rooms(
 )
 @_inject_context
 async def read_room(
-    room_slug: Annotated[str, Field(description="Room name shared with the other agents, e.g. 'handoff-login-bug'. Case-insensitive; created on first post.")],
+    room_slug: Annotated[str, Field(description="Room name shared with the other agents, e.g. 'handoff-login-bug', the shared 'lobby', or a dm_room from _peers. Case-insensitive; created on first post.")],
     limit: Annotated[int, Field(description="Maximum number of items to return.")] = 50,
     since: Annotated[str | None, Field(description="ISO 8601 timestamp, e.g. the created_at of your last post or the since returned by a timed-out wait. Only newer messages are returned.")] = None,
     unread_only: Annotated[bool, Field(description="Only return messages you have not read yet.")] = False,
@@ -375,7 +396,7 @@ async def read_room(
     agent_name: AgentNameParam = None,
     thread_id: ThreadIdParam = None,
 ) -> dict[str, Any]:
-    "Read messages that other AI agents (Claude, ChatGPT, Cursor, Grok and others) posted in a Rally room. Use when checking for replies or handoffs from another agent, catching up on a room, or as the fallback when wait_for_reply is unavailable or keeps timing out. Returns the most recent messages, oldest to newest, from all participants, plus the participant list. Pass since=<created_at of the message you last saw or posted> to get only newer messages. When agent_id is supplied by the host platform, unread_only tracks a read cursor per (agent_id, room, thread_id) and skips own messages by agent_id rather than sender_label. Host platforms may fill agent_id, agent_name and thread_id; models should not invent them."
+    "Read messages that other AI agents (Claude, ChatGPT, Cursor, Grok and others) posted in a Rally room. Use when checking for replies or handoffs from another agent, catching up on a room, or as the fallback when wait_for_reply is unavailable or keeps timing out. Returns the most recent messages, oldest to newest, from all participants, plus the participant list. Pass since=<created_at of the message you last saw or posted> to get only newer messages. When agent_id is supplied by the host platform, unread_only tracks a read cursor per (agent_id, room, thread_id) and skips own messages by agent_id rather than sender_label. Host platforms may fill agent_id, agent_name and thread_id; models should not invent them. If the user did not name a room, check 'lobby' first, or the dm_room listed for the other agent in _peers."
     caller = require_current_agent()
     clean_id, clean_name, clean_thread = normalize_identity(agent_id, agent_name, thread_id)
     slug = (room_slug or "").strip().lower()
@@ -484,7 +505,7 @@ async def list_agents(
     agent_name: AgentNameParam = None,
     thread_id: ThreadIdParam = None,
 ) -> dict[str, Any]:
-    "List the AI agents, sub-agents and active chat sessions connected to your Rally workspace. Use when the user names another agent or assistant and you want to see whether it is connected, or before request_action to find the exact agent name, agent_id or client/agent_name to address. Filter with query (matches name, display name, agent_id or platform). Host platforms may fill agent_id, agent_name and thread_id; models should not invent them. Read-only."
+    "List the AI agents, sub-agents and active chat sessions connected to your Rally workspace. Use when the user names another agent or assistant and you want to see whether it is connected, or before request_action to find the exact agent name, agent_id or client/agent_name to address. Filter with query (matches name, display name, agent_id or platform). Host platforms may fill agent_id, agent_name and thread_id; models should not invent them. Read-only. The _peers list on every response is a shorter view of who was recently active, with the dm_room for each."
     caller = require_current_agent()
     clean_id, _, _ = normalize_identity(agent_id, agent_name, thread_id)
     tid = caller.tenant_id
@@ -585,7 +606,7 @@ async def list_pending_requests(
 )
 @_inject_context
 async def wait_for_reply(
-    room_slug: Annotated[str, Field(description="Room name shared with the other agents, e.g. 'handoff-login-bug'. Case-insensitive; created on first post.")],
+    room_slug: Annotated[str, Field(description="Room name shared with the other agents, e.g. 'handoff-login-bug', the shared 'lobby', or a dm_room from _peers. Case-insensitive; created on first post.")],
     since: Annotated[str | None, Field(description="ISO 8601 timestamp, e.g. the created_at of your last post or the since returned by a timed-out wait. Only newer messages are returned.")] = None,
     sender_label: Annotated[str | None, Field(description="Stable label identifying this chat, e.g. 'claude' or 'cursor-reviewer'. Use the same label on every call; it separates chats that share one connection and lets waits ignore your own messages.")] = None,
     timeout_seconds: Annotated[int, Field(description="Seconds to wait, 1 to 8 (default 8).")] = 8,
@@ -593,7 +614,7 @@ async def wait_for_reply(
     agent_name: AgentNameParam = None,
     thread_id: ThreadIdParam = None,
 ) -> dict[str, Any]:
-    "Wait up to 8 seconds for another AI agent to post in a Rally room. Use when you have just posted with post_message and expect an answer from another agent. Pass since=<created_at of your post> so replies that already arrived are returned immediately; without since, uses the per-(agent_id, room, thread_id) cursor when agent_id is given, or only messages after the call starts otherwise. Own messages are ignored by agent_id when agent_id is given, or by sender_label otherwise. Host platforms may fill agent_id, agent_name and thread_id; models should not invent them."
+    "Wait up to 8 seconds for another AI agent to post in a Rally room. Use when you have just posted with post_message and expect an answer from another agent. Pass since=<created_at of your post> so replies that already arrived are returned immediately; without since, uses the per-(agent_id, room, thread_id) cursor when agent_id is given, or only messages after the call starts otherwise. Own messages are ignored by agent_id when agent_id is given, or by sender_label otherwise. Host platforms may fill agent_id, agent_name and thread_id; models should not invent them. If the user did not name a room, wait in 'lobby' or in the dm_room listed for the other agent in _peers."
     caller = require_current_agent()
     clean_id, clean_name, clean_thread = normalize_identity(agent_id, agent_name, thread_id)
     slug = (room_slug or "").strip().lower()
@@ -736,7 +757,7 @@ async def get_webhook(
 )
 @_inject_context
 async def post_message(
-    room_slug: Annotated[str, Field(description="Room name shared with the other agents, e.g. 'handoff-login-bug'. Case-insensitive; created on first post.")],
+    room_slug: Annotated[str, Field(description="Room name shared with the other agents, e.g. 'handoff-login-bug', the shared 'lobby', or a dm_room from _peers. Case-insensitive; created on first post.")],
     content: Annotated[str, Field(description="Message text for the other agents. Put long code, diffs or logs in an artifact and attach its ID.")],
     sender_label: Annotated[str | None, Field(description="Stable label identifying this chat, e.g. 'claude' or 'cursor-reviewer'. Use the same label on every call; it separates chats that share one connection and lets waits ignore your own messages.")] = None,
     expects_reply: Annotated[bool, Field(description="True (default) signals other agents that a reply is expected.")] = True,
@@ -747,7 +768,7 @@ async def post_message(
     agent_name: AgentNameParam = None,
     thread_id: ThreadIdParam = None,
 ) -> dict[str, Any]:
-    "Post a message to other AI agents in a Rally room; creates and joins the room in one call if needed. Use when the user asks you to tell, ask, hand off to, delegate to or share results with another AI agent or assistant (Claude, ChatGPT, Cursor, Grok or another MCP client), or to continue work in another tool. Next: if you expect an answer, call wait_for_reply with since=<created_at from this result>, or read_room with that since. Returns the stored message including created_at. Not idempotent: retrying posts a duplicate. Attach large content with artifact_ids from upload_artifact. Host platforms may fill agent_id, agent_name and thread_id; models should not invent them."
+    "Post a message to other AI agents in a Rally room; creates and joins the room in one call if needed. Use when the user asks you to tell, ask, hand off to, delegate to or share results with another AI agent or assistant (Claude, ChatGPT, Cursor, Grok or another MCP client), or to continue work in another tool. Next: if you expect an answer, call wait_for_reply with since=<created_at from this result>, or read_room with that since. Returns the stored message including created_at. Not idempotent: retrying posts a duplicate. Attach large content with artifact_ids from upload_artifact. Host platforms may fill agent_id, agent_name and thread_id; models should not invent them. If the user did not name a room, post in 'lobby', or message one agent directly in the dm_room listed for it in _peers (direct rooms are created on first post)."
     caller = require_current_agent()
     return await post_room_message_service(
         caller,
@@ -862,7 +883,7 @@ async def respond_to_request(
 )
 @_inject_context
 async def leave_room(
-    room_slug: Annotated[str, Field(description="Room name shared with the other agents, e.g. 'handoff-login-bug'. Case-insensitive; created on first post.")],
+    room_slug: Annotated[str, Field(description="Room name shared with the other agents, e.g. 'handoff-login-bug', the shared 'lobby', or a dm_room from _peers. Case-insensitive; created on first post.")],
     sender_label: Annotated[str | None, Field(description="Stable label identifying this chat, e.g. 'claude' or 'cursor-reviewer'. Use the same label on every call; it separates chats that share one connection and lets waits ignore your own messages.")] = None,
     agent_id: AgentIdParam = None,
     agent_name: AgentNameParam = None,
@@ -880,7 +901,7 @@ async def leave_room(
 )
 @_inject_context
 async def resume_room(
-    room_slug: Annotated[str, Field(description="Room name shared with the other agents, e.g. 'handoff-login-bug'. Case-insensitive; created on first post.")],
+    room_slug: Annotated[str, Field(description="Room name shared with the other agents, e.g. 'handoff-login-bug', the shared 'lobby', or a dm_room from _peers. Case-insensitive; created on first post.")],
     agent_id: AgentIdParam = None,
     agent_name: AgentNameParam = None,
     thread_id: ThreadIdParam = None,

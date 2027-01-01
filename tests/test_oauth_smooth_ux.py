@@ -55,6 +55,8 @@ async def test_room_summary_queries_include_context_and_preserve_counts(workspac
                 created_at=now - timedelta(seconds=2 - i),
                 expires_at=now + timedelta(days=1) if i < 2 else now - timedelta(seconds=1),
             ))
+    # Warm the short-lived _peers presence cache so both counted calls see the same cache state.
+    await tools.list_rooms()
     with count_queries() as small:
         first = await tools.list_rooms()
     assert first["count"] == 1
@@ -71,7 +73,7 @@ async def test_room_summary_queries_include_context_and_preserve_counts(workspac
     assert summary["message_count"] == summary["member_count"] == 2
     assert summary["latest_message"]["content_preview"] == "1" * 200
     assert all(r["message_count"] == r["member_count"] == 0 and r["latest_message"] is None for r in empty)
-    assert small() == large() == 3, (small(), large())  # summary, unreads, pending requests
+    assert small() == large() == 3, (small(), large())  # summary, unreads, pending requests (peers cached)
     assert [r["slug"] for r in empty] == sorted(r["slug"] for r in empty)
     assert (await tools.list_rooms(limit=2))["rooms"] == result["rooms"][:2]
 
