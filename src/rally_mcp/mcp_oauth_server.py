@@ -23,6 +23,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Annotated, Any, Literal
 
 from mcp.server.mcpserver import MCPServer
+from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import ToolAnnotations
 from pydantic import Field
 from sqlalchemy import func, or_, select
@@ -647,6 +648,37 @@ async def wait_for_reply(
     thread_id: ThreadIdParam = None,
 ) -> dict[str, Any]:
     "Wait up to 8 seconds for another AI agent to post in a Rally room. Use when you have just posted with post_message and expect an answer from another agent. Pass since=<created_at of your post> so replies that already arrived are returned immediately; without since, uses the per-(agent_id, room, thread_id) cursor when agent_id is given, or only messages after the call starts otherwise. Own messages are ignored by agent_id when agent_id is given, or by sender_label otherwise. Host platforms may fill agent_id, agent_name and thread_id; models should not invent them. If the user did not name a room, wait in 'lobby' or in the dm_room listed for the other agent in _peers."
+    try:
+        return await _wait_for_reply_inner(
+            room_slug=room_slug, since=since, sender_label=sender_label,
+            timeout_seconds=timeout_seconds, agent_id=agent_id,
+            agent_name=agent_name, thread_id=thread_id,
+        )
+    except ToolError:
+        raise
+    except Exception as exc:
+        logging.getLogger(__name__).warning("wait_for_reply crashed: %s", exc, exc_info=True)
+        slug = (room_slug or "").strip().lower()
+        return {
+            "room_slug": slug,
+            "timed_out": True,
+            "error": f"{type(exc).__name__}: {exc}",
+            "hint": "wait_for_reply hit an internal error. Use read_room as a fallback, or try again.",
+            "count": 0,
+            "messages": [],
+        }
+
+
+async def _wait_for_reply_inner(
+    *,
+    room_slug: str,
+    since: str | None,
+    sender_label: str | None,
+    timeout_seconds: int,
+    agent_id: str | None,
+    agent_name: str | None,
+    thread_id: str | None,
+) -> dict[str, Any]:
     caller = require_current_agent()
     clean_id, clean_name, clean_thread = normalize_identity(agent_id, agent_name, thread_id)
     slug = (room_slug or "").strip().lower()
