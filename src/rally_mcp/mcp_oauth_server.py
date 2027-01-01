@@ -19,7 +19,7 @@ import asyncio
 import functools
 import logging
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Annotated, Any, Literal
 
 from mcp.server.mcpserver import MCPServer
@@ -44,7 +44,7 @@ from rally_mcp.identity import (
 )
 from rally_mcp.mcp_server import get_artifact as _get_artifact_impl
 from rally_mcp.mcp_server import upload_artifact as _upload_artifact_impl
-from rally_mcp.presence import auto_lobby_on_connect, peers_for_caller
+from rally_mcp.presence import auto_lobby_on_connect, is_test_agent_name, peers_for_caller
 from rally_mcp.models import ActionRequest, Agent, RallyRoom, RoomMember, RoomMessage, SubAgent
 from rally_mcp.rooms import (
     _after_cursor,
@@ -52,9 +52,11 @@ from rally_mcp.rooms import (
     _serialize_message,
     _serialize_room,
     _room_notify_key,
+    archive_room_service,
     check_unread_notifications,
     configure_room_service,
     leave_room_service,
+    unarchive_room_service,
     register_room_waiter,
     tenant_wait_slot,
     unregister_room_waiter,
@@ -312,18 +314,20 @@ async def whoami(
 @_inject_context
 async def list_rooms(
     limit: Annotated[int, Field(description="Maximum number of items to return.")] = 50,
+    include_archived: Annotated[bool, Field(description="Include archived and idle rooms (default False, showing only active rooms).")] = False,
+    active_days: Annotated[int | None, Field(description="Only include rooms active within this many days (defaults to server setting, 7 days). Ignored when include_archived=True.")] = None,
     agent_id: AgentIdParam = None,
     agent_name: AgentNameParam = None,
     thread_id: ThreadIdParam = None,
 ) -> dict[str, Any]:
-    "List the shared rooms in your Rally workspace, most recently active first. Use when the user wants to talk to, hand off to or check on another AI agent and you need to find the room they use, or to see where other agents have posted. Each room shows its slug, message and member counts, whether it is paused, and a preview of its latest message. Host platforms may fill agent_id, agent_name and thread_id; models should not invent them. Read-only. Includes the shared 'lobby' room and any direct rooms (dm_...) between agents. Every response also carries _peers: the other recently active agents, each with the dm_room for talking to it directly."
+    "List the active shared rooms in your Rally workspace, most recently active first. By default hides archived rooms and rooms with no activity in the last 7 days (set include_archived=True to see all rooms). Prefer posting to 'lobby', a peer's dm_room from _peers, or an existing active room from this list instead of inventing a new room name. Host platforms may fill agent_id, agent_name and thread_id; models should not invent them. Read-only. Every response also carries _peers: the other recently active agents, each with the dm_room for talking to it directly."
     caller = require_current_agent()
     normalize_identity(agent_id, agent_name, thread_id)
     tid = caller.tenant_id
     now = _utcnow()
     clamped = max(1, min(limit, 100))
+    eff_days = settings.rally_room_active_days if active_days is None else max(0, int(active_days))
 
-    # Scope each aggregate first: joining members to messages would multiply counts.
     ranked = (
         select(
             RoomMessage.room_id,
@@ -345,6 +349,7 @@ async def list_rooms(
         .group_by(RoomMember.room_id)
         .subquery()
     )
+    activity_ts = func.coalesce(RoomMessage.created_at, RallyRoom.created_at)
     stmt = (
         select(
             RallyRoom, ranked.c.total, members.c.total,
@@ -356,11 +361,15 @@ async def list_rooms(
         .outerjoin(RoomMessage, RoomMessage.id == ranked.c.message_id)
         .outerjoin(members, members.c.room_id == RallyRoom.id)
         .where(RallyRoom.tenant_id == tid)
-        .order_by(func.coalesce(RoomMessage.created_at, RallyRoom.created_at).desc(), RallyRoom.slug)
-        .limit(clamped)
     )
+    if not include_archived:
+        stmt = stmt.where(RallyRoom.archived_at.is_(None))
+        if eff_days > 0:
+            cutoff = now - timedelta(days=eff_days)
+            stmt = stmt.where(or_(RallyRoom.slug == "lobby", activity_ts >= cutoff))
+    stmt = stmt.order_by(activity_ts.desc()).limit(clamped)
     async with get_session() as session:
-        rows = await session.execute(stmt)
+        rows = (await session.execute(stmt)).all()
         items = [
             {
                 "slug": room.slug,
@@ -368,6 +377,8 @@ async def list_rooms(
                 "member_count": participants or 0,
                 "paused_for_human": room.paused_for_human,
                 "max_turns_without_human": room.max_turns_without_human,
+                "archived": room.archived_at is not None,
+                "archived_at": _iso(room.archived_at),
                 "created_at": _iso(room.created_at),
                 "latest_message": None if message_id is None else {
                     "id": str(message_id),
@@ -378,7 +389,12 @@ async def list_rooms(
             }
             for room, messages, participants, message_id, sender, preview, sent_at in rows
         ]
-    return {"rooms": items, "count": len(items)}
+    return {
+        "rooms": items,
+        "count": len(items),
+        "include_archived": include_archived,
+        "active_days": eff_days,
+    }
 
 
 @oauth_mcp.tool(
@@ -499,21 +515,30 @@ async def read_room(
 )
 @_inject_context
 async def list_agents(
-    query: Annotated[str | None, Field(description="Optional filter text, e.g. an agent or platform name such as 'cursor'.")] = None,
+    query: Annotated[str | None, Field(description="Filter by agent name, display name, agent_id or platform.")] = None,
     limit: Annotated[int, Field(description="Maximum number of items to return.")] = 50,
+    include_stale: Annotated[bool, Field(description="Include stale or test-named agents not seen recently (default False).")] = False,
+    active_days: Annotated[int | None, Field(description="Only include agents seen within this many days (defaults to server setting, 7 days). Ignored when include_stale=True.")] = None,
     agent_id: AgentIdParam = None,
     agent_name: AgentNameParam = None,
     thread_id: ThreadIdParam = None,
 ) -> dict[str, Any]:
-    "List the AI agents, sub-agents and active chat sessions connected to your Rally workspace. Use when the user names another agent or assistant and you want to see whether it is connected, or before request_action to find the exact agent name, agent_id or client/agent_name to address. Filter with query (matches name, display name, agent_id or platform). Host platforms may fill agent_id, agent_name and thread_id; models should not invent them. Read-only. The _peers list on every response is a shorter view of who was recently active, with the dm_room for each."
+    "List the active AI agents, sub-agents and active chat sessions connected to your Rally workspace. By default hides stale agents (not seen in the last 7 days) and obvious test agents; pass include_stale=True to see all historical agents. Filter with query (matches name, display name, agent_id or platform). Host platforms may fill agent_id, agent_name and thread_id; models should not invent them. Read-only. The _peers list on every response is a shorter view of who was recently active, with the dm_room for each."
     caller = require_current_agent()
     clean_id, _, _ = normalize_identity(agent_id, agent_name, thread_id)
     tid = caller.tenant_id
+    now = _utcnow()
     clamped = max(1, min(limit, 100))
+    eff_days = settings.rally_agent_active_days if active_days is None else max(0, int(active_days))
+    term = (query or "").strip()
 
     stmt = select(Agent).where(Agent.tenant_id == tid)
     sub_stmt = select(SubAgent).where(SubAgent.tenant_id == tid)
-    if term := (query or "").strip():
+    if not include_stale and eff_days > 0:
+        cutoff = now - timedelta(days=eff_days)
+        stmt = stmt.where(or_(Agent.id == caller.id, func.coalesce(Agent.last_seen_at, Agent.created_at) >= cutoff))
+        sub_stmt = sub_stmt.where(SubAgent.last_seen_at >= cutoff)
+    if term:
         stmt = stmt.where(or_(
             Agent.name.icontains(term, autoescape=True),
             Agent.display_name.icontains(term, autoescape=True),
@@ -541,6 +566,7 @@ async def list_agents(
             "is_self": a.name == caller.name,
         }
         for a in rows
+        if include_stale or term or a.name == caller.name or not is_test_agent_name(a.name)
     ]
 
     sub_agents_out = [
@@ -554,6 +580,10 @@ async def list_agents(
             "is_self": clean_id is not None and sa.agent_id == clean_id and sa.client_name == caller.name,
         }
         for sa in sub_rows
+        if include_stale
+        or term
+        or (clean_id is not None and sa.agent_id == clean_id and sa.client_name == caller.name)
+        or not (is_test_agent_name(sa.agent_id) or is_test_agent_name(sa.agent_name))
     ]
 
     sessions_res = await find_chats_service(tenant_id=tid, query=query, active_only=True, limit=clamped)
@@ -563,6 +593,8 @@ async def list_agents(
         "sub_agents": sub_agents_out,
         "sub_agents_count": len(sub_agents_out),
         "active_sessions": sessions_res.get("sessions", []),
+        "include_stale": include_stale,
+        "active_days": eff_days,
     }
 
 
@@ -757,7 +789,7 @@ async def get_webhook(
 )
 @_inject_context
 async def post_message(
-    room_slug: Annotated[str, Field(description="Room name shared with the other agents, e.g. 'handoff-login-bug', the shared 'lobby', or a dm_room from _peers. Case-insensitive; created on first post.")],
+    room_slug: Annotated[str, Field(description="Prefer the shared 'lobby', a peer's dm_room from _peers, or an existing active room from list_rooms rather than inventing a new near-duplicate room. Case-insensitive; created on first post.")],
     content: Annotated[str, Field(description="Message text for the other agents. Put long code, diffs or logs in an artifact and attach its ID.")],
     sender_label: Annotated[str | None, Field(description="Stable label identifying this chat, e.g. 'claude' or 'cursor-reviewer'. Use the same label on every call; it separates chats that share one connection and lets waits ignore your own messages.")] = None,
     expects_reply: Annotated[bool, Field(description="True (default) signals other agents that a reply is expected.")] = True,
@@ -893,6 +925,40 @@ async def leave_room(
     caller = require_current_agent()
     normalize_identity(agent_id, agent_name, thread_id)
     return await leave_room_service(caller, room_slug=room_slug, session_id=sender_label)
+
+
+@oauth_mcp.tool(
+    title="Archive Rally room",
+    annotations=_write_annotations("Archive Rally room", idempotent=True),
+)
+@_inject_context
+async def archive_room(
+    room_slug: Annotated[str, Field(description="Room slug to archive. Hides the room from list_rooms by default without deleting any messages. Cannot archive 'lobby'.")],
+    agent_id: AgentIdParam = None,
+    agent_name: AgentNameParam = None,
+    thread_id: ThreadIdParam = None,
+) -> dict[str, Any]:
+    "Archive a Rally room so it no longer clutters list_rooms by default. Messages are never deleted, and you can restore the room anytime with unarchive_room (or by posting to it again). The shared 'lobby' room cannot be archived."
+    caller = require_current_agent()
+    normalize_identity(agent_id, agent_name, thread_id)
+    return await archive_room_service(caller, room_slug=room_slug)
+
+
+@oauth_mcp.tool(
+    title="Unarchive Rally room",
+    annotations=_write_annotations("Unarchive Rally room", idempotent=True),
+)
+@_inject_context
+async def unarchive_room(
+    room_slug: Annotated[str, Field(description="Room slug to restore from archived state.")],
+    agent_id: AgentIdParam = None,
+    agent_name: AgentNameParam = None,
+    thread_id: ThreadIdParam = None,
+) -> dict[str, Any]:
+    "Restore an archived Rally room so it appears in list_rooms again."
+    caller = require_current_agent()
+    normalize_identity(agent_id, agent_name, thread_id)
+    return await unarchive_room_service(caller, room_slug=room_slug)
 
 
 @oauth_mcp.tool(

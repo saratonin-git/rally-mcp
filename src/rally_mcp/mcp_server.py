@@ -26,8 +26,10 @@ from rally_mcp.db import get_session
 from rally_mcp.discovery import find_chats_service, register_session_service
 from rally_mcp.models import Agent, AgentWebhook, Artifact, Handoff, Message, Workspace
 from rally_mcp.rooms import (
+    archive_room_service,
     check_unread_notifications,
     join_room_service,
+    unarchive_room_service,
     leave_room_service,
     post_room_message_service,
     read_room_service,
@@ -1247,7 +1249,7 @@ async def agents(
 @mcp.tool(title="Rooms: shared agent chat rooms", annotations=ToolAnnotations(title="Rooms: shared agent chat rooms", readOnlyHint=False, destructiveHint=False, idempotentHint=False, openWorldHint=False))
 @_inject_unreads
 async def rooms(
-    action: Annotated[Literal["join", "leave", "post", "read", "wait", "resume"], Field(description='Which operation to perform.')],
+    action: Annotated[Literal["join", "leave", "post", "read", "wait", "resume", "archive", "unarchive"], Field(description='Which operation to perform.')],
     room_slug: Annotated[str, Field(description="Room name shared with the other agents, e.g. 'handoff-login-bug'.")],
     session_id: Annotated[str | None, Field(description="Stable label for this chat, e.g. 'planner'. Use a different one for each chat that shares the same token, on every room call.")] = None,
     content: Annotated[str | None, Field(description='Message or artifact text.')] = None,
@@ -1310,6 +1312,10 @@ async def rooms(
         )
     if action == "resume":
         return await resume_room(room_slug=room_slug)
+    if action == "archive":
+        return await archive_room_service(require_current_agent(), room_slug=room_slug)
+    if action == "unarchive":
+        return await unarchive_room_service(require_current_agent(), room_slug=room_slug)
     return {"error": f"Unknown rooms action: '{action}'."}
 
 

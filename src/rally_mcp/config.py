@@ -23,6 +23,9 @@ class Settings(BaseSettings):
     rally_allow_insecure_webhooks: bool = False
     rally_room_message_ttl_days: int = 7
     rally_room_default_max_turns: int = 10
+    rally_room_active_days: int = 7
+    rally_room_auto_archive_days: int = 30
+    rally_agent_active_days: int = 7
     rally_action_default_ttl_seconds: int = 300
     rally_action_max_loop_depth: int = 5
     rally_debug_mirror_webhook_url: str | None = None

@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import re
 import time
 import uuid
 from collections import OrderedDict
@@ -59,6 +60,32 @@ READ_ONLY_TOOLS = frozenset({
     "wait_for_reply",
     "get_webhook",
 })
+
+
+_TEST_AGENT_PREFIXES = (
+    "test-",
+    "test_",
+    "smoke-",
+    "smoke_",
+    "prd08_",
+    "prod-oauth-test",
+    "sandra-deploy-check",
+    "sandra-proto-check",
+    "live-demo",
+)
+_TEST_AGENT_RE = re.compile(r"^(?:ss\d+-check.*|.*[-_](?:test|smoke|verify|check))$", re.IGNORECASE)
+
+
+def is_test_agent_name(value: str | None) -> bool:
+    """Return True for obvious automated-test / smoke-check agent names."""
+    if not value:
+        return False
+    low = value.strip().lower()
+    if not low:
+        return False
+    if any(low.startswith(prefix) for prefix in _TEST_AGENT_PREFIXES):
+        return True
+    return bool(_TEST_AGENT_RE.match(low))
 
 
 def _utcnow() -> datetime:
@@ -327,6 +354,12 @@ async def peers_for_caller(caller: Any, agent_id: str | None) -> list[dict[str, 
             else client_key(p["client_id"])
         )
         if key == me:
+            continue
+        if (
+            is_test_agent_name(p.get("agent_name"))
+            or is_test_agent_name(p.get("agent_id"))
+            or is_test_agent_name(p.get("client"))
+        ):
             continue
         if not clean_id and p["kind"] == "sub" and p["client_id"] == str(caller.id):
             # Sub-agents of the caller's own connection are listed, with their direct rooms.
