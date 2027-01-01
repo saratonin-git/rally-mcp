@@ -353,7 +353,7 @@ async def test_oauth_tool_surface_annotations_and_legacy_preserved(oauth_env: Me
                     "request_action",
                     "respond_to_request",
                     "leave_room",
-                    "resume_room",
+                    "archive_room", "unarchive_room", "resume_room",
                     "configure_room",
                     "set_webhook",
                     "rotate_webhook_secret",

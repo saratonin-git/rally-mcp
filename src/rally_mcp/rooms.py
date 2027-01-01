@@ -305,6 +305,8 @@ def _serialize_room(room: RallyRoom) -> dict[str, Any]:
         "consecutive_agent_turns": room.consecutive_agent_turns,
         "paused_for_human": room.paused_for_human,
         "retention_days": room.retention_days,
+        "archived": room.archived_at is not None,
+        "archived_at": _iso(room.archived_at),
         "created_at": _iso(room.created_at),
     }
 
@@ -567,6 +569,60 @@ async def configure_room_service(
     return {"configured": True, "room": room_data}
 
 
+async def archive_room_service(
+    agent: Agent,
+    *,
+    room_slug: str,
+) -> dict[str, Any]:
+    slug = (room_slug or "").strip().lower()
+    if not slug:
+        return {"error": "room_slug is required."}
+    if slug == "lobby":
+        return {"error": "The shared 'lobby' room cannot be archived."}
+    tid = getattr(agent, "tenant_id", "default")
+    async with get_session() as session:
+        room = (
+            await session.execute(
+                select(RallyRoom)
+                .where(RallyRoom.tenant_id == tid, RallyRoom.slug == slug)
+                .with_for_update()
+            )
+        ).scalar_one_or_none()
+        if room is None:
+            return {"error": f"Room '{slug}' not found."}
+        if room.archived_at is None:
+            room.archived_at = _utcnow()
+            await session.flush()
+        room_data = _serialize_room(room)
+    return {"archived": True, "room": room_data}
+
+
+async def unarchive_room_service(
+    agent: Agent,
+    *,
+    room_slug: str,
+) -> dict[str, Any]:
+    slug = (room_slug or "").strip().lower()
+    if not slug:
+        return {"error": "room_slug is required."}
+    tid = getattr(agent, "tenant_id", "default")
+    async with get_session() as session:
+        room = (
+            await session.execute(
+                select(RallyRoom)
+                .where(RallyRoom.tenant_id == tid, RallyRoom.slug == slug)
+                .with_for_update()
+            )
+        ).scalar_one_or_none()
+        if room is None:
+            return {"error": f"Room '{slug}' not found."}
+        if room.archived_at is not None:
+            room.archived_at = None
+            await session.flush()
+        room_data = _serialize_room(room)
+    return {"archived": False, "room": room_data}
+
+
 async def resume_room_service(
     agent: Agent,
     *,
@@ -652,8 +708,39 @@ async def post_room_message_service(
 
     tid = getattr(agent, "tenant_id", "default")
     notify_key = _room_notify_key(tid, slug)
+    room_was_created = False
+    existing_active_rooms: list[str] = []
     async with get_session() as session:
+        existed = (
+            await session.execute(
+                select(RallyRoom.id).where(RallyRoom.tenant_id == tid, RallyRoom.slug == slug)
+            )
+        ).scalar_one_or_none()
+        room_was_created = existed is None
         room = await _get_or_create_room(session, slug, tenant_id=tid)
+        if room.archived_at is not None:
+            room.archived_at = None
+        if room_was_created and slug != "lobby" and not slug.startswith("dm_"):
+            active_cutoff = _utcnow() - timedelta(days=max(1, int(settings.rally_room_active_days or 7)))
+            other_rows = (
+                await session.execute(
+                    select(RallyRoom.slug)
+                    .outerjoin(RoomMessage, RoomMessage.room_id == RallyRoom.id)
+                    .where(
+                        RallyRoom.tenant_id == tid,
+                        RallyRoom.slug != slug,
+                        RallyRoom.archived_at.is_(None),
+                    )
+                    .group_by(RallyRoom.id)
+                    .having(
+                        (RallyRoom.slug == "lobby")
+                        | (func.coalesce(func.max(RoomMessage.created_at), RallyRoom.created_at) >= active_cutoff)
+                    )
+                    .order_by(func.coalesce(func.max(RoomMessage.created_at), RallyRoom.created_at).desc())
+                    .limit(8)
+                )
+            ).scalars().all()
+            existing_active_rooms = list(other_rows)
 
         # Beta guard: cap stored room messages per self-serve (OAuth) tenant.
         if (
@@ -873,13 +960,21 @@ async def post_room_message_service(
             {"format": content_format, "expects_reply": expects_reply},
         )
 
-    return {
+    result: dict[str, Any] = {
         **msg_data,
         "message": msg_data,
         "room": room_data,
         "paused_for_human": room_data["paused_for_human"],
         "delivery_hints": delivery_hints,
     }
+    if room_was_created and existing_active_rooms:
+        result["room_created"] = True
+        result["existing_active_rooms"] = existing_active_rooms
+        result["hint"] = (
+            f"Created new room '{slug}'. To avoid room sprawl, prefer 'lobby', a direct room "
+            f"(dm_...) from _peers, or an existing active room: {', '.join(existing_active_rooms)}."
+        )
+    return result
 
 
 async def _fetch_room_messages(
@@ -1119,15 +1214,44 @@ async def prune_expired_room_messages(batch_size: int = 5000) -> int:
             return total
 
 
+async def auto_archive_idle_rooms() -> int:
+    """Archive non-lobby rooms idle for rally_room_auto_archive_days. Never deletes messages."""
+    days = int(settings.rally_room_auto_archive_days or 0)
+    if days <= 0:
+        return 0
+    now = _utcnow()
+    cutoff = now - timedelta(days=days)
+    async with get_session() as session:
+        idle_ids = (
+            await session.execute(
+                select(RallyRoom.id)
+                .outerjoin(RoomMessage, RoomMessage.room_id == RallyRoom.id)
+                .where(RallyRoom.archived_at.is_(None), RallyRoom.slug != "lobby")
+                .group_by(RallyRoom.id)
+                .having(func.coalesce(func.max(RoomMessage.created_at), RallyRoom.created_at) < cutoff)
+            )
+        ).scalars().all()
+        if not idle_ids:
+            return 0
+        from sqlalchemy import update
+        await session.execute(
+            update(RallyRoom).where(RallyRoom.id.in_(idle_ids)).values(archived_at=now)
+        )
+        return len(idle_ids)
+
+
 async def room_message_cleanup_loop(interval_seconds: float = 900.0) -> None:
-    """Periodically delete expired room messages while the app is running."""
+    """Periodically delete expired room messages and auto-archive idle rooms."""
     while True:
         try:
-            removed = await prune_expired_room_messages()
-            if removed:
-                logger.info("Deleted %d expired room messages", removed)
+            deleted = await prune_expired_room_messages()
+            if deleted:
+                logger.info("Pruned %d expired room messages", deleted)
+            archived = await auto_archive_idle_rooms()
+            if archived:
+                logger.info("Auto-archived %d idle rooms", archived)
         except asyncio.CancelledError:
             raise
         except Exception:
-            logger.exception("Expired room message cleanup failed")
+            logger.exception("Error in room cleanup loop")
         await asyncio.sleep(interval_seconds)

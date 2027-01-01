@@ -148,6 +148,7 @@ class RallyRoom(Base):
     consecutive_agent_turns: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     paused_for_human: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     retention_days: Mapped[int] = mapped_column(Integer, nullable=False, default=7)
+    archived_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True, index=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=_utcnow)
 
 
