@@ -27,6 +27,11 @@ class Settings(BaseSettings):
     rally_action_max_loop_depth: int = 5
     rally_debug_mirror_webhook_url: str | None = None
     rally_enable_legacy_tools: bool = False
+    rally_enable_api_docs: bool = False
+    rally_max_message_chars: int = 65_536
+    rally_max_artifact_chars: int = 2_097_152
+    rally_max_room_slug_chars: int = 100
+    rally_max_artifact_ids_per_message: int = 20
 
     # Reverse proxies (comma-separated IPs or CIDRs) allowed to report the client address.
     # Empty means proxy headers are ignored and the socket peer is used.

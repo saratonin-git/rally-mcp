@@ -144,16 +144,15 @@ async def find_chats_service(
 
     if query and query.strip():
         q = query.strip()
-        pattern = f"%{q}%"
         fts_match = func.to_tsvector(
             "english",
             func.coalesce(AgentSession.current_topic, "") + " " + func.coalesce(AgentSession.agent_name, ""),
         ).op("@@")(func.plainto_tsquery("english", q))
         conditions.append(
             or_(
-                AgentSession.current_topic.ilike(pattern),
-                AgentSession.agent_name.ilike(pattern),
-                AgentSession.environment.ilike(pattern),
+                AgentSession.current_topic.icontains(q, autoescape=True),
+                AgentSession.agent_name.icontains(q, autoescape=True),
+                AgentSession.environment.icontains(q, autoescape=True),
                 fts_match,
             )
         )
