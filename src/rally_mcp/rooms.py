@@ -224,6 +224,67 @@ def _iso(dt: datetime | None) -> str | None:
     return dt.isoformat() if dt is not None else None
 
 
+# Per-tenant count of wait_for_reply calls currently waiting.
+_tenant_waiters: dict[str, int] = {}
+
+
+class TooManyWaitersError(ToolError):
+    """Raised when a tenant already has the maximum number of concurrent waits."""
+
+
+def register_room_waiter(notify_key: str) -> asyncio.Event:
+    """Register an event that LISTEN/NOTIFY (or a local post) sets when the room changes."""
+    event = asyncio.Event()
+    _room_waiters.setdefault(notify_key, set()).add(event)
+    return event
+
+
+def unregister_room_waiter(notify_key: str, event: asyncio.Event) -> None:
+    waiters = _room_waiters.get(notify_key)
+    if waiters is None:
+        return
+    waiters.discard(event)
+    if not waiters:
+        _room_waiters.pop(notify_key, None)
+
+
+class tenant_wait_slot:
+    """Async context manager limiting concurrent wait_for_reply calls per tenant."""
+
+    def __init__(self, tenant_id: str) -> None:
+        self.tenant_id = (tenant_id or "default").strip()
+
+    async def __aenter__(self) -> "tenant_wait_slot":
+        limit = settings.rally_max_concurrent_waiters_per_tenant
+        active = _tenant_waiters.get(self.tenant_id, 0)
+        if limit > 0 and active >= limit:
+            raise TooManyWaitersError(
+                f"TooManyWaitersError: this workspace already has {active} wait_for_reply calls "
+                f"waiting (limit {limit}). Use read_room instead, or try again shortly."
+            )
+        _tenant_waiters[self.tenant_id] = active + 1
+        return self
+
+    async def __aexit__(self, *exc: object) -> None:
+        active = _tenant_waiters.get(self.tenant_id, 0) - 1
+        if active > 0:
+            _tenant_waiters[self.tenant_id] = active
+        else:
+            _tenant_waiters.pop(self.tenant_id, None)
+
+
+async def wait_for_room_event(event: asyncio.Event, timeout: float) -> None:
+    """Sleep until the room is notified or `timeout` seconds pass (slow fallback poll)."""
+    if timeout <= 0:
+        return
+    try:
+        await asyncio.wait_for(event.wait(), timeout=timeout)
+    except asyncio.TimeoutError:
+        pass
+    finally:
+        event.clear()
+
+
 def notify_room_waiters(room_key: str) -> None:
     """Wake all active wait_for_reply coroutines listening on `room_key` (tenant_id:room_slug or bare slug)."""
     waiters = _room_waiters.get(room_key)
@@ -311,6 +372,18 @@ async def _get_or_create_room(
         ).scalar_one_or_none()
         if ws is not None:
             workspace_id = ws.id
+
+    if room is None and settings.rally_max_rooms_per_tenant > 0:
+        room_count = (
+            await session.execute(
+                select(func.count(RallyRoom.id)).where(RallyRoom.tenant_id == tid)
+            )
+        ).scalar_one()
+        if room_count >= settings.rally_max_rooms_per_tenant:
+            raise ToolError(
+                f"TenantRoomLimitError: this workspace has reached its limit of "
+                f"{settings.rally_max_rooms_per_tenant} rooms."
+            )
 
     if room is None:
         # A concurrent first post may have created it since the initial lookup.
@@ -550,6 +623,11 @@ async def post_room_message_service(
                 f"Must be one of {sorted(VALID_CONTENT_FORMATS)}."
             )
         }
+    # MCP callers are AI agents and cannot prove a human typed the message, so a
+    # claimed sender_type="human" is stored and counted as an agent turn. Otherwise any
+    # agent could reset or bypass the consecutive-turn pause. Use resume_room to continue.
+    if sender_type == "human" and not settings.rally_trust_human_sender_type:
+        sender_type = "agent"
     if sender_type not in VALID_SENDER_TYPES:
         return {
             "error": (
@@ -587,7 +665,7 @@ async def post_room_message_service(
                 await session.execute(
                     select(func.count(RoomMessage.id))
                     .join(RallyRoom, RallyRoom.id == RoomMessage.room_id)
-                    .where(RallyRoom.tenant_id == tid)
+                    .where(RallyRoom.tenant_id == tid, RoomMessage.expires_at > _utcnow())
                 )
             ).scalar_one()
             if stored >= settings.rally_oauth_max_room_messages_per_tenant:
@@ -955,28 +1033,35 @@ async def wait_for_reply_service(
 
     Each call returns within 8 seconds so proxies do not drop it. If the caller asked
     for longer, the result has `retry: true` and the caller should wait again.
+
+    The wait sleeps on the room's LISTEN/NOTIFY event and wakes as soon as a message is
+    posted. A slow fallback poll re-checks the database in case a notification is missed.
     """
     slug = (room_slug or "").strip().lower()
-    POLL_INTERVAL = 1.5  # seconds between DB checks
     TRANSPORT_SAFE_MAX = 8.0  # each individual wait call returns before MCP proxies can kill it
     requested = max(1.0, min(float(timeout_seconds), 300.0))  # honour up to 5 min
     clamped_timeout = min(requested, TRANSPORT_SAFE_MAX)  # but each call is short
-    deadline = time.monotonic() + clamped_timeout
+    started = time.monotonic()
+    deadline = started + clamped_timeout
+    fallback_poll = max(0.5, float(settings.rally_wait_fallback_poll_seconds))
+    tid = getattr(agent, "tenant_id", "default")
+    notify_key = _room_notify_key(tid, slug)
 
-    # Immediate check before polling in case a peer already replied.
-    messages, room_data = await _fetch_room_messages(
-        agent,
-        room_slug=slug,
-        session_id=session_id,
-        unread_only=True,
-        exclude_self=True,
-        limit=50,
-        advance_cursor=True,
-        agent_id=agent_id,
-        agent_name=agent_name,
-        thread_id=thread_id,
-    )
-    if messages:
+    async def _check() -> tuple[list[dict[str, Any]], dict[str, Any] | None]:
+        return await _fetch_room_messages(
+            agent,
+            room_slug=slug,
+            session_id=session_id,
+            unread_only=True,
+            exclude_self=True,
+            limit=50,
+            advance_cursor=True,
+            agent_id=agent_id,
+            agent_name=agent_name,
+            thread_id=thread_id,
+        )
+
+    def _found(messages: list[dict[str, Any]], room_data: dict[str, Any] | None) -> dict[str, Any]:
         return {
             "room_slug": slug,
             "room": room_data,
@@ -985,35 +1070,64 @@ async def wait_for_reply_service(
             "messages": messages,
         }
 
-    # Sleep briefly, then check the database again.
+    # Immediate check before waiting in case a peer already replied.
+    messages, room_data = await _check()
+    if messages:
+        return _found(messages, room_data)
+
+    async with tenant_wait_slot(tid):
+        event = register_room_waiter(notify_key)
+        try:
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return {
+                        "room_slug": slug,
+                        "room": room_data,
+                        "timed_out": True,
+                        "retry": requested > TRANSPORT_SAFE_MAX,
+                        "seconds_remaining": max(0, int(requested - (time.monotonic() - started))),
+                        "hint": "No messages yet. Call wait again to keep listening." if requested > TRANSPORT_SAFE_MAX else "No messages arrived within the timeout.",
+                        "count": 0,
+                        "messages": [],
+                    }
+                # Clear before checking so a notification that lands during the check is kept.
+                event.clear()
+                messages, room_data = await _check()
+                if messages:
+                    return _found(messages, room_data)
+                await wait_for_room_event(event, min(fallback_poll, remaining))
+        finally:
+            unregister_room_waiter(notify_key, event)
+
+
+async def prune_expired_room_messages(batch_size: int = 5000) -> int:
+    """Delete room messages past their expiry. Reads already hide them; this removes them."""
+    total = 0
     while True:
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            return {
-                "room_slug": slug,
-                "room": room_data,
-                "timed_out": True,
-                "retry": requested > TRANSPORT_SAFE_MAX,
-                "seconds_remaining": max(0, int(requested - (time.monotonic() - (deadline - clamped_timeout)))),
-                "hint": "No messages yet. Call wait again to keep listening." if requested > TRANSPORT_SAFE_MAX else "No messages arrived within the timeout.",
-                "count": 0,
-                "messages": [],
-            }
-        await asyncio.sleep(min(POLL_INTERVAL, remaining))
-        messages, room_data = await _fetch_room_messages(
-            agent,
-            room_slug=slug,
-            session_id=session_id,
-            unread_only=True,
-            exclude_self=True,
-            limit=50,
-            advance_cursor=True,
-        )
-        if messages:
-            return {
-                "room_slug": slug,
-                "room": room_data,
-                "timed_out": False,
-                "count": len(messages),
-                "messages": messages,
-            }
+        async with get_session() as session:
+            ids = (
+                await session.execute(
+                    select(RoomMessage.id).where(RoomMessage.expires_at <= _utcnow()).limit(batch_size)
+                )
+            ).scalars().all()
+            if not ids:
+                return total
+            res = await session.execute(delete(RoomMessage).where(RoomMessage.id.in_(ids)))
+            total += res.rowcount or 0
+        if len(ids) < batch_size:
+            return total
+
+
+async def room_message_cleanup_loop(interval_seconds: float = 900.0) -> None:
+    """Periodically delete expired room messages while the app is running."""
+    while True:
+        try:
+            removed = await prune_expired_room_messages()
+            if removed:
+                logger.info("Deleted %d expired room messages", removed)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("Expired room message cleanup failed")
+        await asyncio.sleep(interval_seconds)

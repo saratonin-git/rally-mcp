@@ -32,6 +32,17 @@ class Settings(BaseSettings):
     rally_max_artifact_chars: int = 2_097_152
     rally_max_room_slug_chars: int = 100
     rally_max_artifact_ids_per_message: int = 20
+    # wait_for_reply sleeps on Postgres LISTEN/NOTIFY and re-checks the database this often
+    # in case a notification is missed. Concurrent waits allowed per workspace (0 = no limit).
+    rally_wait_fallback_poll_seconds: float = 4.0
+    rally_max_concurrent_waiters_per_tenant: int = 10
+    # Per-workspace quotas (0 = no limit).
+    rally_max_rooms_per_tenant: int = 500
+    rally_max_artifacts_per_tenant: int = 2000
+    rally_max_pending_actions_per_tenant: int = 500
+    # Legacy callers may pass sender_type="human". Off by default: such messages are treated
+    # as agent turns so they cannot bypass the consecutive-turn pause.
+    rally_trust_human_sender_type: bool = False
 
     # Reverse proxies (comma-separated IPs or CIDRs) allowed to report the client address.
     # Empty means proxy headers are ignored and the socket peer is used.

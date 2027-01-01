@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 from contextlib import asynccontextmanager
 from typing import Any
 
@@ -194,6 +195,13 @@ def create_app() -> FastAPI:
             validate_mailer_config()
             await cleanup_expired_oauth_rows()
             cleanup_task = asyncio.create_task(oauth_cleanup_loop())
+        from rally_mcp.rooms import prune_expired_room_messages, room_message_cleanup_loop
+
+        try:
+            await prune_expired_room_messages()
+        except Exception:
+            logging.getLogger(__name__).exception("Expired room message cleanup failed at startup")
+        room_cleanup_task = asyncio.create_task(room_message_cleanup_loop())
         await start_room_listener()
         try:
             async with mcp.session_manager.run(), oauth_mcp.session_manager.run():
@@ -201,6 +209,7 @@ def create_app() -> FastAPI:
         finally:
             if cleanup_task is not None:
                 cleanup_task.cancel()
+            room_cleanup_task.cancel()
             await stop_room_listener()
             await close_webhook_client()
 

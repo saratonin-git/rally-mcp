@@ -30,6 +30,7 @@ from sqlalchemy import func, or_, select
 from rally_mcp import __version__
 from rally_mcp.actions import parse_timestamp, pending_at, request_action_service, respond_action_service
 from rally_mcp.auth import current_session_id_var, require_current_agent
+from rally_mcp.config import settings
 from rally_mcp.db import get_session
 from rally_mcp.discovery import find_chats_service
 from rally_mcp.identity import (
@@ -49,9 +50,14 @@ from rally_mcp.rooms import (
     _effective_member_name,
     _serialize_message,
     _serialize_room,
+    _room_notify_key,
     check_unread_notifications,
     configure_room_service,
     leave_room_service,
+    register_room_waiter,
+    tenant_wait_slot,
+    unregister_room_waiter,
+    wait_for_room_event,
     post_room_message_service,
     resume_room_service,
 )
@@ -600,8 +606,16 @@ async def wait_for_reply(
     exclude_sender = _effective_member_name(caller, sender_label) if (sender_label and not clean_id) else None
 
     clamped_timeout = max(1.0, min(float(timeout_seconds), 8.0))
-    poll_interval = 1.0
     deadline = time.monotonic() + clamped_timeout
+
+    def _reply(messages: list[dict[str, Any]], room_data: dict[str, Any] | None) -> dict[str, Any]:
+        return {
+            "room_slug": slug,
+            "room": room_data,
+            "timed_out": False,
+            "count": len(messages),
+            "messages": messages,
+        }
 
     async def _poll_once() -> tuple[list[dict[str, Any]], dict[str, Any] | None]:
         now = _utcnow()
@@ -664,27 +678,34 @@ async def wait_for_reply(
 
             return [_serialize_message(m, slug) for m in rows], _serialize_room(room)
 
-    while True:
-        messages, room_data = await _poll_once()
-        if messages:
-            return {
-                "room_slug": slug,
-                "room": room_data,
-                "timed_out": False,
-                "count": len(messages),
-                "messages": messages,
-            }
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            return {
-                "room_slug": slug,
-                "room": room_data,
-                "timed_out": True,
-                "since": _iso(fallback_since),
-                "count": 0,
-                "messages": [],
-            }
-        await asyncio.sleep(min(poll_interval, remaining))
+    messages, room_data = await _poll_once()
+    if messages:
+        return _reply(messages, room_data)
+
+    fallback_poll = max(0.5, float(settings.rally_wait_fallback_poll_seconds))
+    # Sleep on the room's LISTEN/NOTIFY event; a slow fallback poll covers missed notifications.
+    async with tenant_wait_slot(tid):
+        event = register_room_waiter(_room_notify_key(tid, slug))
+        try:
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return {
+                        "room_slug": slug,
+                        "room": room_data,
+                        "timed_out": True,
+                        "since": _iso(fallback_since),
+                        "count": 0,
+                        "messages": [],
+                    }
+                # Clear before checking so a notification that lands during the check is kept.
+                event.clear()
+                messages, room_data = await _poll_once()
+                if messages:
+                    return _reply(messages, room_data)
+                await wait_for_room_event(event, min(fallback_poll, remaining))
+        finally:
+            unregister_room_waiter(_room_notify_key(tid, slug), event)
 
 
 @oauth_mcp.tool(

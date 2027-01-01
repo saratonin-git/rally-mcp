@@ -8,7 +8,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from mcp.server.mcpserver.exceptions import ToolError
-from sqlalchemy import select, text
+from sqlalchemy import func, select, text
 from sqlalchemy.orm.attributes import flag_modified
 
 from rally_mcp.config import settings
@@ -310,6 +310,23 @@ async def request_action_service(
                 return _serialize_action(existing, requires_human_approval=requires_approval)
 
         now = _utcnow()
+        if settings.rally_max_pending_actions_per_tenant > 0:
+            pending = (
+                await session.execute(
+                    select(func.count(ActionRequest.id)).where(
+                        ActionRequest.tenant_id == tid,
+                        ActionRequest.status == "pending",
+                        ActionRequest.expires_at > now,
+                    )
+                )
+            ).scalar_one()
+            if pending >= settings.rally_max_pending_actions_per_tenant:
+                return {
+                    "error": (
+                        f"TenantPendingActionLimitError: this workspace has reached its limit of "
+                        f"{settings.rally_max_pending_actions_per_tenant} pending action requests."
+                    )
+                }
         action = ActionRequest(
             **fields,
             to_thread_id=resolved_to_thread_id,

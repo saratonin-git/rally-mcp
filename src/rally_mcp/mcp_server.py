@@ -10,7 +10,7 @@ from typing import Annotated, Any, Literal
 from mcp.server.mcpserver import MCPServer
 from mcp.types import ToolAnnotations
 from pydantic import Field
-from sqlalchemy import and_, or_, select
+from sqlalchemy import and_, func, or_, select
 
 from rally_mcp import __version__
 from rally_mcp.actions import (
@@ -734,6 +734,20 @@ async def upload_artifact(
                 return {"error": f"Workspace '{workspace}' not found."}
             ws_id = ws.id
             ws_slug = ws.slug
+
+        if settings.rally_max_artifacts_per_tenant > 0:
+            stored = (
+                await session.execute(
+                    select(func.count(Artifact.id)).where(Artifact.tenant_id == caller.tenant_id)
+                )
+            ).scalar_one()
+            if stored >= settings.rally_max_artifacts_per_tenant:
+                return {
+                    "error": (
+                        f"TenantArtifactLimitError: this workspace has reached its limit of "
+                        f"{settings.rally_max_artifacts_per_tenant} artifacts."
+                    )
+                }
 
         art = Artifact(
             tenant_id=caller.tenant_id,
