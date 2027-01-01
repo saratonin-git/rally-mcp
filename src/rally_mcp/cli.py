@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import logging
+import re
 import asyncio
 import sys
 
@@ -14,6 +15,39 @@ from rally_mcp.auth import generate_token, hash_token
 from rally_mcp.config import settings
 from rally_mcp.db import close_db, get_session, init_db
 from rally_mcp.models import Agent, Workspace
+
+
+
+_MCP_PATH_TOKEN_RE = re.compile(r"(/mcp/)[^\s/?#]+")
+
+
+class _RedactMcpPathTokenFilter(logging.Filter):
+    """Redact legacy /mcp/<token> bearer tokens from uvicorn access logs."""
+
+    @classmethod
+    def redact(cls, value: str) -> str:
+        return _MCP_PATH_TOKEN_RE.sub(r"\1[REDACTED]", value)
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        if isinstance(record.msg, str) and "/mcp/" in record.msg:
+            record.msg = self.redact(record.msg)
+        if isinstance(record.args, tuple):
+            record.args = tuple(
+                self.redact(a) if isinstance(a, str) and "/mcp/" in a else a
+                for a in record.args
+            )
+        elif isinstance(record.args, dict):
+            record.args = {
+                k: (self.redact(v) if isinstance(v, str) and "/mcp/" in v else v)
+                for k, v in record.args.items()
+            }
+        return True
+
+
+def _install_access_log_redaction() -> None:
+    access_logger = logging.getLogger("uvicorn.access")
+    if not any(isinstance(f, _RedactMcpPathTokenFilter) for f in access_logger.filters):
+        access_logger.addFilter(_RedactMcpPathTokenFilter())
 
 
 async def _ensure_agent(
@@ -197,6 +231,7 @@ def main(argv: list[str] | None = None) -> None:
             handler.setFormatter(logging.Formatter("%(levelname)s %(name)s: %(message)s"))
             app_logger.addHandler(handler)
         app_logger.setLevel(logging.INFO)
+        _install_access_log_redaction()
         uvicorn.run("rally_mcp.app:app", host=args.host, port=args.port, log_level="info",
             # Rally applies RALLY_TRUSTED_PROXIES itself and needs the real socket peer.
             proxy_headers=False,

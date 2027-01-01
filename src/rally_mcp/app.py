@@ -148,6 +148,37 @@ class DualAuthMCPApp:
             current_agent_var.reset(ctx_token)
 
 
+
+class SecurityHeadersMiddleware:
+    """Add baseline HTTP security headers without overwriting stricter route-level headers."""
+
+    _DEFAULTS: tuple[tuple[bytes, bytes], ...] = (
+        (b"x-content-type-options", b"nosniff"),
+        (b"referrer-policy", b"strict-origin-when-cross-origin"),
+        (b"x-frame-options", b"DENY"),
+    )
+
+    def __init__(self, app: Any) -> None:
+        self.app = app
+
+    async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
+        if scope.get("type") != "http":
+            await self.app(scope, receive, send)
+            return
+
+        async def send_with_headers(message: dict[str, Any]) -> None:
+            if message.get("type") == "http.response.start":
+                headers = list(message.get("headers") or [])
+                present = {k.lower() for k, _ in headers}
+                for key, value in self._DEFAULTS:
+                    if key not in present:
+                        headers.append((key, value))
+                message = {**message, "headers": headers}
+            await send(message)
+
+        await self.app(scope, receive, send_with_headers)
+
+
 def create_app() -> FastAPI:
     mcp_asgi_app = _build_mcp_asgi_app(mcp)
     oauth_mcp_asgi_app = _build_mcp_asgi_app(oauth_mcp)
@@ -178,6 +209,9 @@ def create_app() -> FastAPI:
         version=__version__,
         description="Cross-platform MCP hub for AI agents — no more handovers.",
         lifespan=lifespan,
+        docs_url="/docs" if settings.rally_enable_api_docs else None,
+        redoc_url="/redoc" if settings.rally_enable_api_docs else None,
+        openapi_url="/openapi.json" if settings.rally_enable_api_docs else None,
     )
 
     @application.get("/health")
@@ -198,6 +232,7 @@ def create_app() -> FastAPI:
     application.add_api_route("/robots.txt", serve_core, methods=["GET"], response_class=PlainTextResponse)
     application.add_api_route("/sitemap.xml", serve_core, methods=["GET"], response_class=Response)
     application.add_middleware(WebsiteMiddleware)
+    application.add_middleware(SecurityHeadersMiddleware)
 
     if settings.rally_oauth_enabled:
         mount_oauth_routes(application)

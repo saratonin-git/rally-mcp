@@ -259,9 +259,9 @@ async def _get_or_create_room(
         )
         room = (await session.execute(locked)).scalar_one()
     if max_turns_without_human is not None and max_turns_without_human > 0:
-        room.max_turns_without_human = max_turns_without_human
+        room.max_turns_without_human = min(int(max_turns_without_human), 1000)
     if retention_days is not None and retention_days > 0:
-        room.retention_days = retention_days
+        room.retention_days = min(int(retention_days), 90)
     return room
 
 
@@ -300,6 +300,8 @@ async def join_room_service(
     slug = (room_slug or "").strip().lower()
     if not slug:
         return {"error": "room_slug is required."}
+    if len(slug) > settings.rally_max_room_slug_chars:
+        return {"error": f"room_slug exceeds maximum length of {settings.rally_max_room_slug_chars} characters."}
     if webhook_url:
         url_error = validate_webhook_url(webhook_url)
         if url_error:
@@ -420,6 +422,8 @@ async def post_room_message_service(
     slug = (room_slug or "").strip().lower()
     if not slug:
         return {"error": "room_slug is required."}
+    if len(slug) > settings.rally_max_room_slug_chars:
+        return {"error": f"room_slug exceeds maximum length of {settings.rally_max_room_slug_chars} characters."}
     if content_format not in VALID_CONTENT_FORMATS:
         return {
             "error": (
@@ -433,6 +437,17 @@ async def post_room_message_service(
                 f"Invalid sender_type '{sender_type}'. "
                 f"Must be one of {sorted(VALID_SENDER_TYPES)}."
             )
+        }
+    if len(content) > settings.rally_max_message_chars:
+        return {
+            "error": (
+                f"Message content exceeds maximum length of {settings.rally_max_message_chars} characters. "
+                "Upload large content with upload_artifact and attach its ID."
+            )
+        }
+    if artifact_ids and len(artifact_ids) > settings.rally_max_artifact_ids_per_message:
+        return {
+            "error": f"At most {settings.rally_max_artifact_ids_per_message} artifact_ids may be attached to a message."
         }
 
     mentions = sorted(extract_mentions(content))

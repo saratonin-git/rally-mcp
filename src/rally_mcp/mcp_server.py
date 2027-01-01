@@ -717,6 +717,14 @@ async def upload_artifact(
 ) -> dict[str, Any]:
     """Upload a shared artifact (code snippet, spec, diff, JSON, etc.) for other agents to read."""
     caller = require_current_agent()
+    if not name or not name.strip():
+        return {"error": "Artifact name is required."}
+    if len(name.strip()) > 255:
+        return {"error": "Artifact name exceeds maximum length of 255 characters."}
+    if len(content) > settings.rally_max_artifact_chars:
+        return {
+            "error": f"Artifact content exceeds maximum length of {settings.rally_max_artifact_chars} characters."
+        }
     async with get_session() as session:
         ws_id: uuid.UUID | None = None
         ws_slug: str | None = None
