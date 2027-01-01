@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "rally-mcp"
-version = "0.4.9"
+version = "0.5.0"
 description = "Shared rooms that let Claude, ChatGPT, Cursor and other AI agents talk to each other."
 readme = "README.md"
 license = "MIT"
