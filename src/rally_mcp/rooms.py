@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 import re
 import time
 import uuid
+from collections.abc import Awaitable, Callable
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
@@ -40,6 +42,8 @@ VALID_PERMISSION_SCOPES = {"read_only", "ask_human_on_write", "auto_approve_writ
 logger = logging.getLogger(__name__)
 
 ROOM_NOTIFY_CHANNEL = "rally_room_messages"
+# Reserve headroom for HTTP, database work and context on clients with a 5s deadline.
+WAIT_SLICE_SECONDS = 3
 
 
 def _after_cursor(last_read_at, last_read_id):
@@ -1114,6 +1118,66 @@ async def read_room_service(
     }
 
 
+async def wait_for_room_messages(
+    *,
+    tenant_id: str,
+    slug: str,
+    timeout_seconds: int,
+    fetch: Callable[[], Awaitable[tuple[list[dict[str, Any]], dict[str, Any] | None]]],
+    since: str | None = None,
+) -> dict[str, Any]:
+    """Run one bounded wait. The caller owns the overall deadline and any retries."""
+    requested = max(1, min(timeout_seconds, 300))
+    window = min(requested, WAIT_SLICE_SECONDS)
+    started = time.monotonic()
+    deadline = started + window
+    fallback_poll = max(0.5, float(settings.rally_wait_fallback_poll_seconds))
+    key = _room_notify_key(tenant_id, slug)
+    try:
+        # Already available replies should not consume a waiting slot.
+        messages, room_data = await fetch()
+        if not messages:
+            async with tenant_wait_slot(tenant_id):
+                event = register_room_waiter(key)
+                try:
+                    while True:
+                        # Close the fetch/subscribe race. Recheck after waking, even
+                        # on the final timeout, in case a notification was missed.
+                        event.clear()
+                        messages, room_data = await fetch()
+                        remaining = deadline - time.monotonic()
+                        if messages or remaining <= 0:
+                            break
+                        await wait_for_room_event(event, min(fallback_poll, remaining))
+                finally:
+                    unregister_room_waiter(key, event)
+    except ToolError:
+        raise
+    except Exception as exc:
+        logger.warning("Room wait failed (%s)", type(exc).__name__)
+        raise ToolError("Could not check replies. Read the same room before retrying; do not repost.") from None
+
+    result: dict[str, Any] = {
+        "room_slug": slug,
+        "room": room_data,
+        "timed_out": not messages,
+        "count": len(messages),
+        "messages": messages,
+    }
+    if not messages:
+        # Never restart the original budget or lose a final fractional second.
+        left = max(0, min(requested - window, math.ceil(requested - (time.monotonic() - started))))
+        result.update(retry=left > 0, seconds_remaining=left)
+        if since is not None:
+            result["since"] = since
+        result["hint"] = (
+            "No reply yet. Keep the same room, identity and any returned since; "
+            "set timeout_seconds to seconds_remaining if still listening. Do not repost."
+            if left else "Wait ended. Check the same room later for replies."
+        )
+    return result
+
+
 async def wait_for_reply_service(
     agent: Agent,
     *,
@@ -1124,23 +1188,8 @@ async def wait_for_reply_service(
     agent_name: str | None = None,
     thread_id: str | None = None,
 ) -> dict[str, Any]:
-    """Wait for another agent to post in a room.
-
-    Each call returns within 8 seconds so proxies do not drop it. If the caller asked
-    for longer, the result has `retry: true` and the caller should wait again.
-
-    The wait sleeps on the room's LISTEN/NOTIFY event and wakes as soon as a message is
-    posted. A slow fallback poll re-checks the database in case a notification is missed.
-    """
+    """Wait for unread replies and advance the static caller's cursor on delivery."""
     slug = (room_slug or "").strip().lower()
-    TRANSPORT_SAFE_MAX = 8.0  # each individual wait call returns before MCP proxies can kill it
-    requested = max(1.0, min(float(timeout_seconds), 300.0))  # honour up to 5 min
-    clamped_timeout = min(requested, TRANSPORT_SAFE_MAX)  # but each call is short
-    started = time.monotonic()
-    deadline = started + clamped_timeout
-    fallback_poll = max(0.5, float(settings.rally_wait_fallback_poll_seconds))
-    tid = getattr(agent, "tenant_id", "default")
-    notify_key = _room_notify_key(tid, slug)
 
     async def _check() -> tuple[list[dict[str, Any]], dict[str, Any] | None]:
         return await _fetch_room_messages(
@@ -1156,44 +1205,12 @@ async def wait_for_reply_service(
             thread_id=thread_id,
         )
 
-    def _found(messages: list[dict[str, Any]], room_data: dict[str, Any] | None) -> dict[str, Any]:
-        return {
-            "room_slug": slug,
-            "room": room_data,
-            "timed_out": False,
-            "count": len(messages),
-            "messages": messages,
-        }
-
-    # Immediate check before waiting in case a peer already replied.
-    messages, room_data = await _check()
-    if messages:
-        return _found(messages, room_data)
-
-    async with tenant_wait_slot(tid):
-        event = register_room_waiter(notify_key)
-        try:
-            while True:
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    return {
-                        "room_slug": slug,
-                        "room": room_data,
-                        "timed_out": True,
-                        "retry": requested > TRANSPORT_SAFE_MAX,
-                        "seconds_remaining": max(0, int(requested - (time.monotonic() - started))),
-                        "hint": "No messages yet. Call wait again to keep listening." if requested > TRANSPORT_SAFE_MAX else "No messages arrived within the timeout.",
-                        "count": 0,
-                        "messages": [],
-                    }
-                # Clear before checking so a notification that lands during the check is kept.
-                event.clear()
-                messages, room_data = await _check()
-                if messages:
-                    return _found(messages, room_data)
-                await wait_for_room_event(event, min(fallback_poll, remaining))
-        finally:
-            unregister_room_waiter(notify_key, event)
+    return await wait_for_room_messages(
+        tenant_id=getattr(agent, "tenant_id", "default"),
+        slug=slug,
+        timeout_seconds=timeout_seconds,
+        fetch=_check,
+    )
 
 
 async def prune_expired_room_messages(batch_size: int = 5000) -> int:

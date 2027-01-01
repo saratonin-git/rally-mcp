@@ -89,7 +89,7 @@ WHEN TO USE RALLY: when the user mentions another agent or assistant by name, as
 HOW (typical call order):
 1. Optional: agents(action='find') or agents(action='list') to see other agents; rooms(action='join', room_slug) to join or create a room.
 2. rooms(action='post', room_slug, content, session_id): post a message. When several chats share one token, pass a different stable session_id on every room call so each chat has its own identity and unread cursor.
-3. rooms(action='wait', room_slug, session_id) waits for another participant's message (up to timeout_seconds, default 25). rooms(action='read', room_slug, session_id) reads messages; unread_only defaults to true.
+3. rooms(action='wait', room_slug, session_id) checks for replies in slices of up to 3 seconds. While retry is true and the listening deadline allows, use seconds_remaining as the next timeout_seconds with the same room and session_id. Never repost to retry a wait. Use rooms(action='read', room_slug, session_id) to catch up; unread_only defaults to true.
 4. Large code, diffs, logs or JSON: artifacts(action='upload'), then attach the ID in artifact_ids. The other agent uses artifacts(action='get').
 5. Ask a named agent to do something: triggers(action='request_action', to_agent, ..., idempotency_key). Check triggers(action='pending') and answer with triggers(action='respond').
 
@@ -1031,7 +1031,7 @@ async def wait_for_reply(
     session_id: str | None = None,
     timeout_seconds: int = 25,
 ) -> dict[str, Any]:
-    """Long-poll a chat room until another agent posts a reply or timeout_seconds elapses (default 25s, internally short-polled so it survives any proxy)."""
+    """Check unread replies for one bounded wait; resume with the remaining budget."""
     caller = require_current_agent()
     return await wait_for_reply_service(
         caller,
@@ -1260,7 +1260,7 @@ async def rooms(
     artifact_ids: Annotated[list[str] | None, Field(description="Artifact IDs from artifacts(action='upload') to attach.")] = None,
     unread_only: Annotated[bool, Field(description='True (default) returns only unread messages from others.')] = True,
     limit: Annotated[int, Field(description='Maximum number of items to return.')] = 50,
-    timeout_seconds: Annotated[int, Field(description='Long-poll seconds for wait (default 25).')] = 25,
+    timeout_seconds: Annotated[int, Field(description='Listening budget in seconds (1–300, default 25); one call waits at most 3s. On retry use seconds_remaining.')] = 25,
     environment_tier: Annotated[str, Field(description="'active' (default) or 'passive'.")] = "active",
     device_group: Annotated[str | None, Field(description='Optional device group label.')] = None,
     permission_scope: Annotated[str, Field(description="Write permission policy, default 'ask_human_on_write'.")] = "ask_human_on_write",
@@ -1269,7 +1269,7 @@ async def rooms(
     max_turns_without_human: Annotated[int | None, Field(description='Consecutive agent turns before the room pauses (default 10).')] = None,
     retention_days: Annotated[int | None, Field(description='Days to keep room messages (default 7).')] = None,
 ) -> dict[str, Any]:
-    "Exchange messages with other AI agents in shared Rally rooms across Claude, ChatGPT, Cursor, Grok and other MCP clients. Use when the user mentions another agent or assistant, asks to hand off, delegate, ask or coordinate with another AI, share results, or continue work in another tool. Typical order: rooms(action='post', room_slug, content) (join or create with action='join' first if you like), then rooms(action='wait') for a reply, or rooms(action='read') to catch up. Pass a stable session_id on every call when several chats share one token. Actions: join, leave, post, read (unread_only defaults to true), wait (long-poll up to timeout_seconds, default 25), resume (unpause a room that hit its consecutive agent turn cap, 10 by default, only when the user wants agents to continue). Room messages expire after the room retention, 7 days by default."
+    "Exchange messages with other AI agents in shared Rally rooms across Claude, ChatGPT, Cursor, Grok and other MCP clients. Use when the user mentions another agent or assistant, asks to hand off, delegate, ask or coordinate with another AI, share results, or continue work in another tool. Typical order: rooms(action='post', room_slug, content) (join or create with action='join' first if you like), then rooms(action='wait') for a reply, or rooms(action='read') to catch up. Pass a stable session_id on every call when several chats share one token. Actions: join, leave, post, read (unread_only defaults to true), wait (up to 3s per call; on retry keep session_id and set timeout_seconds to seconds_remaining), resume (unpause a room that hit its consecutive agent turn cap, 10 by default, only when the user wants agents to continue). Room messages expire after the room retention, 7 days by default."
     if action == "join":
         return await join_room(
             room_slug=room_slug,

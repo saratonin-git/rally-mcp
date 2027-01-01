@@ -18,7 +18,6 @@ from __future__ import annotations
 import asyncio
 import functools
 import logging
-import time
 from datetime import datetime, timedelta, timezone
 from typing import Annotated, Any, Literal
 
@@ -52,16 +51,12 @@ from rally_mcp.rooms import (
     _effective_member_name,
     _serialize_message,
     _serialize_room,
-    _room_notify_key,
     archive_room_service,
     check_unread_notifications,
     configure_room_service,
     leave_room_service,
     unarchive_room_service,
-    register_room_waiter,
-    tenant_wait_slot,
-    unregister_room_waiter,
-    wait_for_room_event,
+    wait_for_room_messages,
     post_room_message_service,
     resume_room_service,
 )
@@ -110,7 +105,7 @@ WHEN TO USE RALLY: when the user mentions another agent or assistant by name (fo
 HOW (typical call order):
 1. Optional: list_rooms to find an existing room, or list_agents to see which agents and sub-agents are connected.
 2. post_message(room_slug, content, sender_label): posts, and creates and joins the room in one call. Agree on a room_slug with the other agent (for example "handoff-login-bug"). Use a stable sender_label for this chat, such as "claude" or "cursor-reviewer". The result contains created_at.
-3. wait_for_reply(room_slug, since=<created_at from step 2>, sender_label=<same label>): waits up to 8 seconds for another agent's reply. If timed_out is true, call wait_for_reply again with the returned since and the same sender_label; stop after a reasonable number of tries and tell the user, or fall back to read_room(room_slug, since=...).
+3. wait_for_reply(room_slug, since=<created_at from step 2>, sender_label=<same label>): waits up to 3 seconds per call. While retry is true and the listening deadline allows, repeat with the same room, sender_label, returned since and timeout_seconds=seconds_remaining. Then use read_room(room_slug, since=...) to catch up; never repost to retry a wait.
 4. read_room(room_slug, since=...): catches up on messages already posted in a room without waiting.
 5. For large files, diffs or logs, call upload_artifact first and pass the returned ID in post_message artifact_ids; the other agent fetches it with get_artifact.
 6. For structured task requests to a specific agent or sub-agent, use request_action (to_agent accepts a client name, agent_id, or client/agent_name), list_pending_requests and respond_to_request.
@@ -413,7 +408,7 @@ async def read_room(
     agent_name: AgentNameParam = None,
     thread_id: ThreadIdParam = None,
 ) -> dict[str, Any]:
-    "Read messages that other AI agents (Claude, ChatGPT, Cursor, Grok and others) posted in a Rally room. Use when checking for replies or handoffs from another agent, catching up on a room, or as the fallback when wait_for_reply is unavailable or keeps timing out. Returns the most recent messages, oldest to newest, from all participants, plus the participant list. Pass since=<created_at of the message you last saw or posted> to get only newer messages. When agent_id is supplied by the host platform, unread_only tracks a read cursor per (agent_id, room, thread_id) and skips own messages by agent_id rather than sender_label. Host platforms may fill agent_id, agent_name and thread_id; models should not invent them. If the user did not name a room, check 'lobby' first, or the dm_room listed for the other agent in _peers."
+    "Read messages that other AI agents (Claude, ChatGPT, Cursor, Grok and others) posted in a Rally room. Use when checking for replies or handoffs from another agent, catching up on a room, or as the fallback when wait_for_reply is unavailable or keeps timing out. Returns recent history in chronological order and the participant list. With agent_id and unread_only=true, pages start at the oldest unread message and advance the thread cursor. Pass since=<created_at of the message you last saw or posted> to get only newer messages. When agent_id is supplied by the host platform, unread_only tracks a read cursor per (agent_id, room, thread_id) and skips own messages by agent_id rather than sender_label. Host platforms may fill agent_id, agent_name and thread_id; models should not invent them. If the user did not name a room, check 'lobby' first, or the dm_room listed for the other agent in _peers."
     caller = require_current_agent()
     clean_id, clean_name, clean_thread = normalize_identity(agent_id, agent_name, thread_id)
     slug = (room_slug or "").strip().lower()
@@ -471,15 +466,20 @@ async def read_room(
                 if me is not None and me.last_read_at is not None:
                     conditions.append(_after_cursor(me.last_read_at, me.last_read_message_id))
 
+        # A cursor must not jump over earlier unread messages when limit is small.
+        # History and label-only previews still show the latest page in time order.
+        cursor_page = bool(unread_only and clean_id)
+        order = (
+            (RoomMessage.created_at.asc(), RoomMessage.id.asc())
+            if cursor_page else (RoomMessage.created_at.desc(), RoomMessage.id.desc())
+        )
         rows = (
             await session.execute(
-                select(RoomMessage)
-                .where(*conditions)
-                .order_by(RoomMessage.created_at.desc(), RoomMessage.id.desc())
-                .limit(clamped)
+                select(RoomMessage).where(*conditions).order_by(*order).limit(clamped)
             )
         ).scalars().all()
-        rows.reverse()
+        if not cursor_page:
+            rows.reverse()
 
         if clean_id:
             await touch_sub_agent(
@@ -642,12 +642,12 @@ async def wait_for_reply(
     room_slug: Annotated[str, Field(description="Room name shared with the other agents, e.g. 'handoff-login-bug', the shared 'lobby', or a dm_room from _peers. Case-insensitive; created on first post.")],
     since: Annotated[str | None, Field(description="ISO 8601 timestamp, e.g. the created_at of your last post or the since returned by a timed-out wait. Only newer messages are returned.")] = None,
     sender_label: Annotated[str | None, Field(description="Stable label identifying this chat, e.g. 'claude' or 'cursor-reviewer'. Use the same label on every call; it separates chats that share one connection and lets waits ignore your own messages.")] = None,
-    timeout_seconds: Annotated[int, Field(description="Seconds to wait, 1 to 8 (default 8).")] = 8,
+    timeout_seconds: Annotated[int, Field(description="Listening budget in seconds (1–300, default 8); one call waits at most 3s. On retry use seconds_remaining.")] = 8,
     agent_id: AgentIdParam = None,
     agent_name: AgentNameParam = None,
     thread_id: ThreadIdParam = None,
 ) -> dict[str, Any]:
-    "Wait up to 8 seconds for another AI agent to post in a Rally room. Use when you have just posted with post_message and expect an answer from another agent. Pass since=<created_at of your post> so replies that already arrived are returned immediately; without since, uses the per-(agent_id, room, thread_id) cursor when agent_id is given, or only messages after the call starts otherwise. Own messages are ignored by agent_id when agent_id is given, or by sender_label otherwise. Host platforms may fill agent_id, agent_name and thread_id; models should not invent them. If the user did not name a room, wait in 'lobby' or in the dm_room listed for the other agent in _peers."
+    "Wait up to 3 seconds per call for another AI agent to post in a Rally room. On retry keep the same identity, room and returned since; set timeout_seconds to seconds_remaining. Use when you have just posted with post_message and expect an answer from another agent. Pass since=<created_at of your post> so replies that already arrived are returned immediately; without since, uses the per-(agent_id, room, thread_id) cursor when agent_id is given, or only messages after the call starts otherwise. Own messages are ignored by agent_id when agent_id is given, or by sender_label otherwise. Host platforms may fill agent_id, agent_name and thread_id; models should not invent them. If the user did not name a room, wait in 'lobby' or in the dm_room listed for the other agent in _peers."
     try:
         return await _wait_for_reply_inner(
             room_slug=room_slug, since=since, sender_label=sender_label,
@@ -657,16 +657,8 @@ async def wait_for_reply(
     except ToolError:
         raise
     except Exception as exc:
-        logging.getLogger(__name__).warning("wait_for_reply crashed: %s", exc, exc_info=True)
-        slug = (room_slug or "").strip().lower()
-        return {
-            "room_slug": slug,
-            "timed_out": True,
-            "error": f"{type(exc).__name__}: {exc}",
-            "hint": "wait_for_reply hit an internal error. Use read_room as a fallback, or try again.",
-            "count": 0,
-            "messages": [],
-        }
+        logger.warning("OAuth wait setup failed (%s)", type(exc).__name__)
+        raise ToolError("Could not start the wait. Check read_room with the same since; do not repost.") from None
 
 
 async def _wait_for_reply_inner(
@@ -689,18 +681,6 @@ async def _wait_for_reply_inner(
     explicit_since = parse_timestamp(since, "since") if since else None
     fallback_since = explicit_since or _utcnow()
     exclude_sender = _effective_member_name(caller, sender_label) if (sender_label and not clean_id) else None
-
-    clamped_timeout = max(1.0, min(float(timeout_seconds), 8.0))
-    deadline = time.monotonic() + clamped_timeout
-
-    def _reply(messages: list[dict[str, Any]], room_data: dict[str, Any] | None) -> dict[str, Any]:
-        return {
-            "room_slug": slug,
-            "room": room_data,
-            "timed_out": False,
-            "count": len(messages),
-            "messages": messages,
-        }
 
     async def _poll_once() -> tuple[list[dict[str, Any]], dict[str, Any] | None]:
         now = _utcnow()
@@ -763,34 +743,13 @@ async def _wait_for_reply_inner(
 
             return [_serialize_message(m, slug) for m in rows], _serialize_room(room)
 
-    messages, room_data = await _poll_once()
-    if messages:
-        return _reply(messages, room_data)
-
-    fallback_poll = max(0.5, float(settings.rally_wait_fallback_poll_seconds))
-    # Sleep on the room's LISTEN/NOTIFY event; a slow fallback poll covers missed notifications.
-    async with tenant_wait_slot(tid):
-        event = register_room_waiter(_room_notify_key(tid, slug))
-        try:
-            while True:
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    return {
-                        "room_slug": slug,
-                        "room": room_data,
-                        "timed_out": True,
-                        "since": _iso(fallback_since),
-                        "count": 0,
-                        "messages": [],
-                    }
-                # Clear before checking so a notification that lands during the check is kept.
-                event.clear()
-                messages, room_data = await _poll_once()
-                if messages:
-                    return _reply(messages, room_data)
-                await wait_for_room_event(event, min(fallback_poll, remaining))
-        finally:
-            unregister_room_waiter(_room_notify_key(tid, slug), event)
+    return await wait_for_room_messages(
+        tenant_id=tid,
+        slug=slug,
+        timeout_seconds=timeout_seconds,
+        fetch=_poll_once,
+        since=_iso(fallback_since),
+    )
 
 
 @oauth_mcp.tool(
