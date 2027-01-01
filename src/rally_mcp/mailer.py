@@ -20,6 +20,11 @@ logger = logging.getLogger(__name__)
 class MailerError(RuntimeError):
     """Raised when an email cannot be delivered."""
 
+    def __init__(self, message: str, *, status_code: int | None = None, provider_error: str = "") -> None:
+        super().__init__(message)
+        self.status_code = status_code
+        self.provider_error = provider_error
+
 
 class Mailer(Protocol):
     async def send_email(self, *, to: str, subject: str, text: str) -> None:
@@ -94,6 +99,8 @@ class ResendMailer:
         self._transport = transport
 
     async def send_email(self, *, to: str, subject: str, text: str) -> None:
+        if settings.rally_resend_force_fail:
+            raise MailerError("Resend delivery forced to fail (RALLY_RESEND_FORCE_FAIL).", provider_error="forced_failure")
         if not self.api_key:
             raise MailerError("Mailer is not configured (RESEND_API_KEY is required).")
 
@@ -114,9 +121,23 @@ class ResendMailer:
             logger.warning("resend request failed: %s", type(exc).__name__)
             raise MailerError("Failed to contact mail service.") from exc
 
+        if settings.rally_resend_force_fail:
+            raise MailerError("Resend delivery forced to fail (RALLY_RESEND_FORCE_FAIL).", provider_error="forced_failure")
+
         if resp.status_code not in (200, 201, 202):
-            logger.warning("resend returned HTTP %s", resp.status_code)
-            raise MailerError(f"Mail service rejected delivery (HTTP {resp.status_code}).")
+            provider_error = ""
+            try:
+                body = resp.json()
+                if isinstance(body, dict):
+                    provider_error = str(body.get("name") or body.get("message") or "")[:120]
+            except ValueError:
+                provider_error = ""
+            logger.warning("resend returned HTTP %s %s", resp.status_code, provider_error)
+            raise MailerError(
+                f"Mail service rejected delivery (HTTP {resp.status_code}).",
+                status_code=resp.status_code,
+                provider_error=provider_error,
+            )
 
 
 class SmtpMailer:
@@ -203,6 +224,56 @@ class MemoryMailer:
 _mailer_override: Mailer | None = None
 
 
+def _failure_reason(exc: MailerError) -> str:
+    """Classify a primary delivery failure for logs and alerts."""
+    name = (exc.provider_error or "").lower()
+    if exc.provider_error == "forced_failure":
+        return "forced_failure"
+    if "daily" in name and "quota" in name:
+        return "daily_quota_exceeded"
+    if "monthly" in name and "quota" in name:
+        return "monthly_quota_exceeded"
+    if exc.status_code == 429 or "rate_limit" in name:
+        return "rate_limited"
+    if exc.status_code is not None:
+        return f"http_{exc.status_code}"
+    return "unreachable_or_error"
+
+
+class FallbackMailer:
+    """Send through the primary mailer, then the fallback mailer if the primary fails.
+
+    Every fallback attempt is logged with the marker RALLY_MAIL_FALLBACK so operators
+    can alert on it. The one-time code itself is never logged.
+    """
+
+    def __init__(self, primary: Mailer, fallback: Mailer, *, primary_name: str, fallback_name: str) -> None:
+        self.primary = primary
+        self.fallback = fallback
+        self.primary_name = primary_name
+        self.fallback_name = fallback_name
+
+    async def send_email(self, *, to: str, subject: str, text: str) -> None:
+        try:
+            await self.primary.send_email(to=to, subject=subject, text=text)
+            return
+        except MailerError as primary_exc:
+            reason = _failure_reason(primary_exc)
+            primary_error = str(primary_exc)
+        try:
+            await self.fallback.send_email(to=to, subject=subject, text=text)
+        except MailerError as fallback_exc:
+            logger.error(
+                "RALLY_MAIL_FALLBACK outcome=failed primary=%s reason=%s fallback=%s to=%s primary_error=%s fallback_error=%s",
+                self.primary_name, reason, self.fallback_name, _mask_email(to), primary_error, fallback_exc,
+            )
+            raise MailerError("Could not deliver email through the primary or fallback mail service.") from fallback_exc
+        logger.error(
+            "RALLY_MAIL_FALLBACK outcome=sent primary=%s reason=%s fallback=%s to=%s primary_error=%s",
+            self.primary_name, reason, self.fallback_name, _mask_email(to), primary_error,
+        )
+
+
 def set_mailer(mailer: Mailer | None) -> None:
     """Override the active mailer (primarily for tests or custom adapters)."""
     global _mailer_override
@@ -241,6 +312,8 @@ def validate_mailer_config() -> None:
             "RALLY_MAILER_BACKEND=console is refused while OAuth is enabled on a non-local "
             "RALLY_BASE_URL. Use smtp, http or resend."
         )
+    if backend == "lab_mailer":
+        backend = "http"
     if backend not in {"smtp", "http", "resend"}:
         raise MailerError(f"Unsupported RALLY_MAILER_BACKEND: {backend!r}")
     if not _sender_domain(settings.rally_mail_from):
@@ -254,6 +327,52 @@ def validate_mailer_config() -> None:
             raise MailerError("RALLY_SMTP_HOST is required when OAuth sign-in uses the smtp mailer.")
         if settings.rally_smtp_security.strip().lower() not in {"starttls", "ssl", "none"}:
             raise MailerError("RALLY_SMTP_SECURITY must be starttls, ssl or none.")
+    _validate_fallback_config(backend)
+
+
+def _fallback_backend() -> str:
+    value = settings.rally_mail_fallback_backend.strip().lower()
+    return "http" if value == "lab_mailer" else value
+
+
+def _validate_fallback_config(primary_backend: str) -> None:
+    fallback = _fallback_backend()
+    if not fallback:
+        return
+    if primary_backend != "resend":
+        raise MailerError("RALLY_MAIL_FALLBACK_BACKEND is only supported when RALLY_MAILER_BACKEND=resend.")
+    if fallback not in {"http", "smtp"}:
+        raise MailerError(f"Unsupported RALLY_MAIL_FALLBACK_BACKEND: {settings.rally_mail_fallback_backend!r}")
+    if not _sender_domain(settings.rally_mail_fallback_from):
+        raise MailerError("RALLY_MAIL_FALLBACK_FROM must contain a valid sender address.")
+    if fallback == "http" and not (settings.mailer_url.strip() and settings.mailer_auth_token.strip()):
+        raise MailerError("MAILER_URL and MAILER_AUTH_TOKEN are required for the http mail fallback.")
+    if fallback == "smtp" and not settings.rally_smtp_host.strip():
+        raise MailerError("RALLY_SMTP_HOST is required for the smtp mail fallback.")
+
+
+def _build_fallback() -> Mailer | None:
+    fallback = _fallback_backend()
+    if not fallback:
+        return None
+    if fallback == "http":
+        return HttpMailer(
+            url=settings.mailer_url,
+            token=settings.mailer_auth_token,
+            from_address=settings.rally_mail_fallback_from,
+            timeout=settings.rally_mailer_timeout,
+        )
+    if fallback == "smtp":
+        return SmtpMailer(
+            host=settings.rally_smtp_host,
+            port=settings.rally_smtp_port,
+            username=settings.rally_smtp_username,
+            password=settings.rally_smtp_password,
+            from_address=settings.rally_mail_fallback_from,
+            security=settings.rally_smtp_security,
+            timeout=settings.rally_mailer_timeout,
+        )
+    raise MailerError(f"Unsupported RALLY_MAIL_FALLBACK_BACKEND: {settings.rally_mail_fallback_backend!r}")
 
 
 def get_mailer() -> Mailer:
@@ -285,11 +404,26 @@ def get_mailer() -> Mailer:
             security=settings.rally_smtp_security,
             timeout=settings.rally_mailer_timeout,
         )
+    if backend == "lab_mailer":
+        backend = "http"
+    if backend == "http":
+        return HttpMailer(
+            url=settings.mailer_url,
+            token=settings.mailer_auth_token,
+            from_address=settings.rally_mail_from,
+            timeout=settings.rally_mailer_timeout,
+        )
     if backend == "resend":
-        return ResendMailer(
+        primary = ResendMailer(
             api_key=settings.resend_api_key,
             from_address=settings.rally_mail_from,
             timeout=settings.rally_mailer_timeout,
+        )
+        fallback = _build_fallback()
+        if fallback is None:
+            return primary
+        return FallbackMailer(
+            primary, fallback, primary_name="resend", fallback_name=_fallback_backend(),
         )
     raise MailerError(f"Unsupported RALLY_MAILER_BACKEND: {backend!r}")
 

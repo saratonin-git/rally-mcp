@@ -1,4 +1,4 @@
-"""Serve an optional static website from RALLY_WEB_DIR or RALLY_WEB_BUNDLE."""
+"""Serve the separately maintained public website bundle (rally-web)."""
 
 from __future__ import annotations
 
@@ -324,9 +324,9 @@ def _header(scope, name: bytes) -> str:
 def _plain_http_redirect(scope) -> str | None:
     """Return the https URL when the visitor reached the edge over plain HTTP.
 
-    Only Cloudflare's CF-Visitor header is used. Some proxy chains set
-    X-Forwarded-Proto: http even for HTTPS visitors, so redirecting on that
-    header could loop forever.
+    Only Cloudflare's CF-Visitor header is trusted. Behind the Cloudflare tunnel
+    Traefik sets X-Forwarded-Proto: http on every request, including HTTPS
+    visitors, so redirecting on that header would loop forever.
     """
     if scope.get("method") not in ("GET", "HEAD"):
         return None
@@ -341,6 +341,26 @@ def _plain_http_redirect(scope) -> str | None:
     if query:
         target += "?" + query.decode("latin-1")
     return target
+
+
+def not_found(path: str, head: bool = False) -> Response:
+    """Return the website's HTML 404, preserving plain 404s for assets and older bundles."""
+    headers = {"X-Content-Type-Options": "nosniff", "Cache-Control": "no-cache"}
+    suffix = PurePosixPath(path).suffix.lower()
+    if not path.startswith("/assets/") and suffix in {"", ".html", ".htm"}:
+        found = lookup("/404.html")
+        if found is not None:
+            data = found[1]
+            headers["X-Robots-Tag"] = "noindex"
+            if head:
+                headers["Content-Length"] = str(len(data))
+            return Response(
+                content=b"" if head else data,
+                status_code=404,
+                media_type="text/html; charset=utf-8",
+                headers=headers,
+            )
+    return PlainTextResponse("Not found", status_code=404, headers=headers)
 
 
 class WebsiteMiddleware:
@@ -367,7 +387,7 @@ class WebsiteMiddleware:
                     return
             if path not in core and not _is_backend_path(path):
                 # Unknown public URL: 404 instead of falling through to MCP auth (401).
-                missing = PlainTextResponse("Not found", status_code=404, headers={"X-Content-Type-Options": "nosniff"})
+                missing = not_found(path, head=scope["method"] == "HEAD")
                 await missing(scope, receive, send)
                 return
         await self.app(scope, receive, send)

@@ -1,11 +1,11 @@
-"""PostgreSQL ORM models for rally."""
+"""PostgreSQL ORM models for rally_mcp."""
 
 from __future__ import annotations
 
 import uuid
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 
-from sqlalchemy import Boolean, DateTime, ForeignKey, Index, Integer, String, Text, UniqueConstraint
+from sqlalchemy import BigInteger, Boolean, Date, DateTime, ForeignKey, Index, Integer, String, Text, UniqueConstraint
 from sqlalchemy.dialects.postgresql import JSONB, UUID
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -391,3 +391,18 @@ class OAuthTokenRecord(Base):
     # Shared by every token descended from one sign-in. NULL only on rows from before this column.
     family_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), nullable=True, index=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=_utcnow)
+
+
+class ToolUsageDaily(Base):
+    """Daily MCP tool-call counters. Stores no arguments or content."""
+
+    __tablename__ = "tool_usage_daily"
+    __table_args__ = (Index("ix_tool_usage_daily_date", "date"),)
+
+    date: Mapped[date] = mapped_column(Date, primary_key=True)
+    tenant_id: Mapped[str] = mapped_column(String(100), primary_key=True)
+    client_name: Mapped[str] = mapped_column(String(100), primary_key=True)
+    tool_name: Mapped[str] = mapped_column(String(100), primary_key=True)
+    calls: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
+    errors: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
+    total_ms: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)

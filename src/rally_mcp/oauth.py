@@ -1098,7 +1098,10 @@ def mount_oauth_routes(application: FastAPI, provider: RallyOAuthProvider | None
                     select(func.count(OAuthOtpChallenge.id)).where(OAuthOtpChallenge.created_at >= hour_ago)
                 )
             ).scalar_one()
-            if global_count >= settings.rally_oauth_global_email_hourly_limit:
+            if (
+                settings.rally_oauth_global_email_hourly_limit > 0
+                and global_count >= settings.rally_oauth_global_email_hourly_limit
+            ):
                 logger.warning("OAuth sign-in email global hourly cap reached")
                 resp = _render_email_form(
                     tx_id=auth_req.tx_id,

@@ -64,6 +64,12 @@ class Settings(BaseSettings):
     # resend backend
     resend_api_key: str = ""
     rally_mailer_timeout: float = 10.0
+    # Optional fallback when the resend backend fails (quota, rate limit, outage or bad key).
+    # "http" (alias "lab_mailer") posts to MAILER_URL with RALLY_MAIL_FALLBACK_FROM, or smtp.
+    rally_mail_fallback_backend: str = ""
+    rally_mail_fallback_from: str = ""
+    # Testing only: make every Resend attempt fail so the fallback path can be exercised.
+    rally_resend_force_fail: bool = False
     # Permit the console backend on a non-local base URL. Codes are never printed there.
     rally_oauth_allow_console_mailer: bool = False
 
@@ -73,8 +79,9 @@ class Settings(BaseSettings):
     rally_support_url: str = ""
 
     # Abuse limits
-    # Sign-in emails per hour across the whole server. Keep it within your mail provider's quota.
-    rally_oauth_global_email_hourly_limit: int = 20
+    # Sign-in emails per hour across the whole server. 0 (the default) means no server-wide cap;
+    # abuse is limited per email address and per IP above.
+    rally_oauth_global_email_hourly_limit: int = 0
     # 0 means no limit on self-serve beta accounts.
     rally_oauth_max_signups: int = 0
     rally_oauth_max_clients: int = 5000
