@@ -176,6 +176,9 @@ class RoomMessage(Base):
     )
     sender_name: Mapped[str] = mapped_column(String(100), nullable=False, index=True)
     sender_type: Mapped[str] = mapped_column(String(20), nullable=False, default="agent")
+    sender_agent_id: Mapped[str | None] = mapped_column(String(128), nullable=True, index=True)
+    sender_agent_name: Mapped[str | None] = mapped_column(String(80), nullable=True)
+    sender_thread_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
     content: Mapped[str] = mapped_column(Text, nullable=False)
     content_format: Mapped[str] = mapped_column(String(16), nullable=False, default="text")
     language: Mapped[str | None] = mapped_column(String(32), nullable=True)
@@ -237,6 +240,11 @@ class ActionRequest(Base):
     )
     from_agent: Mapped[str] = mapped_column(String(100), nullable=False, index=True)
     to_agent: Mapped[str] = mapped_column(String(100), nullable=False, index=True)
+    from_agent_id: Mapped[str | None] = mapped_column(String(128), nullable=True, index=True)
+    from_agent_name: Mapped[str | None] = mapped_column(String(80), nullable=True)
+    from_thread_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    to_agent_id: Mapped[str | None] = mapped_column(String(128), nullable=True, index=True)
+    to_thread_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
     action_type: Mapped[str] = mapped_column(String(32), nullable=False)
     resource: Mapped[str] = mapped_column(String(255), nullable=False)
     instruction: Mapped[str] = mapped_column(Text, nullable=False)
@@ -406,3 +414,73 @@ class ToolUsageDaily(Base):
     calls: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
     errors: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
     total_ms: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
+
+class SubAgent(Base):
+    """Sub-agent identity under a shared client connection, keyed by (client_agent_id, agent_id)."""
+
+    __tablename__ = "sub_agents"
+    __table_args__ = (
+        UniqueConstraint("client_agent_id", "agent_id", name="uq_sub_agents_client_agent_id"),
+        Index("ix_sub_agents_tenant_agent_id", "tenant_id", "agent_id"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    tenant_id: Mapped[str] = mapped_column(String(100), nullable=False, default="default", index=True)
+    client_agent_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("agents.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    client_name: Mapped[str] = mapped_column(String(100), nullable=False)
+    agent_id: Mapped[str] = mapped_column(String(128), nullable=False)
+    agent_name: Mapped[str] = mapped_column(String(80), nullable=False, default="")
+    threads: Mapped[list[str]] = mapped_column(JSONB, nullable=False, default=list)
+    last_seen_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=_utcnow)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=_utcnow)
+
+
+class RoomReadCursor(Base):
+    """Per-(room, agent_id, thread_id) read cursor for multi-agent host platforms."""
+
+    __tablename__ = "room_read_cursors"
+    __table_args__ = (
+        UniqueConstraint("room_id", "agent_id", "thread_id", name="uq_room_read_cursors_room_agent_thread"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    room_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("rally_rooms.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    tenant_id: Mapped[str] = mapped_column(String(100), nullable=False, default="default", index=True)
+    client_name: Mapped[str] = mapped_column(String(100), nullable=False)
+    agent_id: Mapped[str] = mapped_column(String(128), nullable=False, index=True)
+    thread_id: Mapped[str] = mapped_column(String(128), nullable=False, default="")
+    last_read_message_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), nullable=True)
+    last_read_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=_utcnow, onupdate=_utcnow
+    )
+
+class TenantWebhook(Base):
+    """Per-tenant (optionally per-client) outbound push webhook for host platforms."""
+
+    __tablename__ = "tenant_webhooks"
+    __table_args__ = (
+        UniqueConstraint("tenant_id", "client_name", name="uq_tenant_webhooks_tenant_client"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    tenant_id: Mapped[str] = mapped_column(String(100), nullable=False, default="default", index=True)
+    # Empty string means tenant-wide; non-empty scopes the webhook to a single client name.
+    client_name: Mapped[str] = mapped_column(String(100), nullable=False, default="")
+    url: Mapped[str] = mapped_column(Text, nullable=False)
+    events: Mapped[list[str]] = mapped_column(JSONB, nullable=False, default=lambda: ["message.created", "action.requested"])
+    secret: Mapped[str] = mapped_column(Text, nullable=False)
+    enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+    failure_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    last_status_code: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    last_delivery_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    last_error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    last_event_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=_utcnow)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=_utcnow, onupdate=_utcnow
+    )

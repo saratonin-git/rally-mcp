@@ -343,6 +343,7 @@ async def test_oauth_tool_surface_annotations_and_legacy_preserved(oauth_env: Me
                     "get_artifact",
                     "list_pending_requests",
                     "wait_for_reply",
+                    "get_webhook",
                 }
                 expected_write = {
                     "post_message",
@@ -351,8 +352,14 @@ async def test_oauth_tool_surface_annotations_and_legacy_preserved(oauth_env: Me
                     "respond_to_request",
                     "leave_room",
                     "resume_room",
+                    "configure_room",
+                    "set_webhook",
+                    "rotate_webhook_secret",
                 }
-                assert set(tools_by_name.keys()) == expected_readonly | expected_write
+                expected_destructive = {
+                    "delete_webhook",
+                }
+                assert set(tools_by_name.keys()) == expected_readonly | expected_write | expected_destructive
 
                 for name in expected_readonly:
                     ann = tools_by_name[name]["annotations"]
@@ -365,6 +372,12 @@ async def test_oauth_tool_surface_annotations_and_legacy_preserved(oauth_env: Me
                     ann = tools_by_name[name]["annotations"]
                     assert ann["readOnlyHint"] is False, f"{name} MUST NOT be readOnlyHint=True"
                     assert ann["destructiveHint"] is False, f"{name} should be destructiveHint=False"
+                    assert ann["openWorldHint"] is False, f"{name} should be openWorldHint=False"
+
+                for name in expected_destructive:
+                    ann = tools_by_name[name]["annotations"]
+                    assert ann["readOnlyHint"] is False, f"{name} MUST NOT be readOnlyHint=True"
+                    assert ann["destructiveHint"] is True, f"{name} should be destructiveHint=True"
                     assert ann["openWorldHint"] is False, f"{name} should be openWorldHint=False"
 
                 # 4. Legacy static-token users still get the unchanged 4-tool surface
