@@ -1,6 +1,12 @@
 # Changelog
 
-## 0.4.8 (unreleased)
+## 0.4.9 (unreleased)
+
+### Fixed
+
+- Rally's own log messages, including the `RALLY_MAIL_FALLBACK` marker, now reach the container log.
+
+## 0.4.8
 
 ### Added
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import logging
 import asyncio
 import sys
 
@@ -188,6 +189,14 @@ def main(argv: list[str] | None = None) -> None:
     elif args.command == "list-agents":
         asyncio.run(_cmd_list_agents(tenant_id=args.tenant))
     elif args.command == "serve":
+        # Uvicorn only configures its own loggers. Send Rally's own log records, such as
+        # the RALLY_MAIL_FALLBACK marker, to stderr so container logs and alerts see them.
+        app_logger = logging.getLogger("rally_mcp")
+        if not app_logger.handlers:
+            handler = logging.StreamHandler()
+            handler.setFormatter(logging.Formatter("%(levelname)s %(name)s: %(message)s"))
+            app_logger.addHandler(handler)
+        app_logger.setLevel(logging.INFO)
         uvicorn.run("rally_mcp.app:app", host=args.host, port=args.port, log_level="info",
             # Rally applies RALLY_TRUSTED_PROXIES itself and needs the real socket peer.
             proxy_headers=False,
